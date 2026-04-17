@@ -10,7 +10,7 @@ from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTa
 
 os.system("cls")
 
-CAMERA_URL   = "http://192.168.1.8:4747/video"
+CAMERA_URL   = "http://192.168.10.127:4747/video"
 NARIZ        = 1
 QUEIXO       = 152
 AMPLIFICACAO = 15  # ← ajuste aqui para testar valores diferentes
