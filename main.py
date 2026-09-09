@@ -22,13 +22,6 @@ def calcular_dimensoes_tela(largura_px, altura_px, polegadas):
     altura_mm = diagonal_mm / math.sqrt(aspect_ratio**2 + 1)
     largura_mm = altura_mm * aspect_ratio
     return largura_mm, altura_mm
-=======
-CAMERA_URL   = "http://192.168.10.127:4747/video"
-NARIZ        = 1
-QUEIXO       = 152
-AMPLIFICACAO = 15  # ← ajuste aqui para testar valores diferentes
-ALPHA        = 0.10  # ← suavização do movimento (0.1 = mais suave, 0.3 = mais rápido)
->>>>>>> 35f38341748290b0159ed019bcd1873ef662c194
 
 SCREEN_WIDTH_MM, SCREEN_HEIGHT_MM = calcular_dimensoes_tela(
     SCREEN_WIDTH_PX, SCREEN_HEIGHT_PX, SCREEN_INCHES
