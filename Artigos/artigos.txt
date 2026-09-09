@@ -1,0 +1,53 @@
+MAGCURSOR(PAGO): https://www.sciencedirect.com/science/article/abs/pii/S0169814125000666
+
+Analise de Olhar(Caontem tabela sobre eye tracking devices): https://www.sciencedirect.com/science/article/pii/S0262885624000647#s0005
+
+Integração de mâo nos sistemas de eye tracking para evitar fatiga: https://www.sciencedirect.com/science/article/abs/pii/S1474034624005287
+
+Analise sobre Eyetracking e Headtracking(Pago):https://www.sciencedirect.com/science/article/abs/pii/S0003687022001089
+
+Relatório global sobre tecnologia assistiva:https://www.who.int/publications/i/item/9789240049451
+
+Eye tracking usando webcam com Mediapipe: https://ieeexplore.ieee.org/abstract/document/10724037
+
+https://ieeexplore.ieee.org/abstract/document/10948000
+
+Evaluation Tobii 5 https://link.springer.com/chapter/10.1007/978-3-030-98404-5_36
+
+Acessibilidade em IHC
+
+https://www.frontiersin.org/journals/artificial-intelligence/articles/10.3389/frai.2024.1349668/full#h12
+Potencial da IA para Acessibilidade Digital
+
+An empirical evaluation of a hands-free computer interaction for users with motor disabilities
+https://www.sciencedirect.com/science/article/pii/S1532046419301686?via%3Dihub
+
+Redesigning Multimodal Interaction: Adaptive Signal Processing and Cross-Modal Interaction for Hands-Free Computer Interaction
+https://www.mdpi.com/1424-8220/25/17/5411
+
+Low-Cost Human–Machine Interface for Computer Control with Facial Landmark Detection and Voice Commands
+https://www.mdpi.com/1424-8220/22/23/9279
+Métricas de Usabilidade
+
+Achieving Usability: Looking for Connections between User-Centred Design Practices and Resultant Usability Metrics in Agile Software Development
+https://pp5.omikk.bme.hu/so/article/view/20512
+
+Human Computer Interaction Metrics in Software Development Life Cycle Phases for Usability Centered Design
+https://d.docs.live.net/7fef7d2686f0704b/Documentos/Human_Computer_Interaction_Metrics_in_So.pdf
+
+Gesture centric interaction: evaluating hand and head gestures in touchless cursor control
+https://www.researchgate.net/publication/385178243_Gesture_centric_interaction_evaluating_hand_and_head_gestures_in_touchless_cursor_control
+
+Erro quadrático médio (RMSE) ou erro absoluto médio (MAE): quando usá-los ou não?
+https://gmd.copernicus.org/articles/15/5481/2022/gmd-15-5481-2022.html
+
+https://agenciadenoticias.ibge.gov.br/agencia-noticias/2012-agencia-de-noticias/noticias/37317-pessoas-com-deficiencia-tem-menor-acesso-a-educacao-ao-trabalho-e-a-renda
+
+QFD
+https://www.scielo.br/j/rae/a/zy3fR4rYx7nYsQQBGs8Pttr/?lang=pt
+
+https://www.researchgate.net/profile/Tauheed-Khan-Mohd/publication/377566964_Comparative_Analysis_and_Evaluation_of_the_Accuracy_of_Pixels_Observed_using_Tobii_Eye_Tracker_5/links/65fca640a8baf573a1cbda56/Comparative-Analysis-and-Evaluation-of-the-Accuracy-of-Pixels-Observed-using-Tobii-Eye-Tracker-5.pdf
+
+CARNEVALLI, J. A.; SASSI, A. C.; MIGUEL, P. A. C. Aplicação do QFD no desenvolvimento de produtos: levantamento sobre seu uso e perspectivas para pesquisas futuras. Gestão & Produção, São Carlos, v. 11, n. 1, p. 33-49, jan./abr. 2004. Disponível em: https://www.scielo.br/j/gp/a/TTzrsvxCJ8WsC9x88xL4HLJ/. Acesso em: 18 maio 2026.
+
+GRIFFIN, A. Patterns of communication among marketing, engineering and manufacturing: A comparison between two new product teams. Management Science, Catonsville, v. 38, n. 3, p. 360-373, mar. 1992. 
