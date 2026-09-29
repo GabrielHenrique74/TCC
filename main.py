@@ -1,223 +1,191 @@
 import cv2
-import json
-import math
-import os
-import numpy as np
 import mediapipe as mp
+import numpy as np
+import pyautogui
+import math
+import threading
+import time
+import keyboard
 from mediapipe.tasks import python
-from mediapipe.tasks.python import vision
+from mediapipe.tasks.python.vision import FaceLandmarker, FaceLandmarkerOptions
+from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTaskRunningMode
 
-# =====================================================================
-# 1. CONFIGURAÇÕES DA TELA E ARQUIVO DE CONFIGURAÇÃO
-# =====================================================================
-SCREEN_WIDTH_PX = 3440
-SCREEN_HEIGHT_PX = 1440
-SCREEN_INCHES = 34.0
-CONFIG_FILE = "calibration.json"
+# ─── CORREÇÃO CRÍTICA DO PYAUTOGUI ───────────────────────────────────────
+pyautogui.PAUSE = 0          # Remove o delay de 0.1s (ESSENCIAL para fluidez)
+pyautogui.FAILSAFE = False   # Impede que a thread morra se bater nos cantos da tela
 
-<<<<<<< HEAD
-def calcular_dimensoes_tela(largura_px, altura_px, polegadas):
-    diagonal_mm = polegadas * 25.4
-    aspect_ratio = largura_px / altura_px
-    altura_mm = diagonal_mm / math.sqrt(aspect_ratio**2 + 1)
-    largura_mm = altura_mm * aspect_ratio
-    return largura_mm, altura_mm
+# ─── CONFIGURAÇÕES DO MONITOR E MOUSE ────────────────────────────────────
+MONITOR_WIDTH, MONITOR_HEIGHT = pyautogui.size()
+CENTER_X = MONITOR_WIDTH // 2
+CENTER_Y = MONITOR_HEIGHT // 2
+mouse_control_enabled = True
 
-SCREEN_WIDTH_MM, SCREEN_HEIGHT_MM = calcular_dimensoes_tela(
-    SCREEN_WIDTH_PX, SCREEN_HEIGHT_PX, SCREEN_INCHES
-)
+# Threads e compartilhamento de variáveis
+mouse_target = [CENTER_X, CENTER_Y]
+mouse_lock = threading.Lock()
 
-camera_offset_x_mm = 0.0
-camera_offset_y_mm = 0.0
+# Variáveis de calibração e suavização
+offset_yaw = 0.0
+offset_pitch = 0.0
 
-if os.path.exists(CONFIG_FILE):
-    try:
-        with open(CONFIG_FILE, 'r') as f:
-            data = json.load(f)
-            camera_offset_x_mm = data.get("offset_x_mm", 0.0)
-            camera_offset_y_mm = data.get("offset_y_mm", 0.0)
-    except Exception as e:
-        print(f"Erro ao ler {CONFIG_FILE}: {e}")
+# EMA (Exponential Moving Average) para suavizar sem gerar delay
+suavizacao = 0.4
+yaw_suavizado = 0.0
+pitch_suavizado = 0.0
+primeiro_frame = True
 
-# =====================================================================
-# 2. MODELO 3D PADRÃO E EIXOS DE VISUALIZAÇÃO
-# =====================================================================
-MODEL_POINTS_3D = np.array([
-    (0.0, 0.0, 0.0),             # Ponta do nariz (1)
-    (0.0, -330.0, -65.0),        # Queixo (152)
-    (-225.0, 170.0, -135.0),     # Canto olho esquerdo (33)
-    (225.0, 170.0, -135.0),      # Canto olho direito (263)
-    (-150.0, -150.0, -125.0),    # Canto boca esquerda (61)
-    (150.0, -150.0, -125.0)      # Canto boca direita (291)
-], dtype=np.float64)
-
-LANDMARK_IDS = [1, 152, 33, 263, 61, 291]
-
-AXIS_3D = np.array([
-    [100.0, 0.0, 0.0],    # Eixo X (Vermelho)
-    [0.0, 100.0, 0.0],    # Eixo Y (Verde)
-    [0.0, 0.0, 300.0]     # Eixo Z (Gaze Ray - Ciano)
-], dtype=np.float64)
-
-base_options = python.BaseOptions(model_asset_path='face_landmarker.task')
-options = vision.FaceLandmarkerOptions(
-    base_options=base_options,
-    output_face_blendshapes=False,
-    output_facial_transformation_matrixes=False,
+# ─── CONFIGURAÇÕES DO MEDIAPIPE ──────────────────────────────────────────
+options = FaceLandmarkerOptions(
+    base_options=python.BaseOptions(model_asset_path="face_landmarker.task"),
+    running_mode=VisionTaskRunningMode.IMAGE,
     num_faces=1
 )
-detector = vision.FaceLandmarker.create_from_options(options)
 
-# =====================================================================
-# 3. FUNÇÕES DE CÁLCULO E CALIBRAÇÃO DINÂMICA
-# =====================================================================
-def estimar_intersecao_bruta_mm(frame, detector_inst):
-    """Calcula a interseção 3D bruta para ser usada durante a calibração."""
-    img_h, img_w, _ = frame.shape
-    camera_matrix = np.array([
-        [img_w, 0, img_w / 2],
-        [0, img_w, img_h / 2],
+# ─── FUNÇÃO 1: CALCULAR ÂNGULOS COM SOLVEPNP ─────────────────────────────
+def calcular_angulos_solvepnp(face_landmarks, w, h):
+    face_2d = np.array([
+        [face_landmarks[1].x * w, face_landmarks[1].y * h],     # Ponta do Nariz
+        [face_landmarks[152].x * w, face_landmarks[152].y * h], # Queixo
+        [face_landmarks[33].x * w, face_landmarks[33].y * h],   # Canto Externo Olho Esq
+        [face_landmarks[263].x * w, face_landmarks[263].y * h], # Canto Externo Olho Dir
+        [face_landmarks[61].x * w, face_landmarks[61].y * h],   # Canto Boca Esq
+        [face_landmarks[291].x * w, face_landmarks[291].y * h]  # Canto Boca Dir
+    ], dtype=np.float64)
+
+    # Modelo Genérico 3D Corrigido (No OpenCV, Y positivo é para BAIXO)
+    face_3d = np.array([
+        [0.0, 0.0, 0.0],             # Ponta do Nariz
+        [0.0, 330.0, -65.0],         # Queixo (Baixo)
+        [-225.0, -170.0, -135.0],    # Canto Olho Esq (Cima, Esquerda)
+        [225.0, -170.0, -135.0],     # Canto Olho Dir (Cima, Direita)
+        [-150.0, 150.0, -125.0],     # Canto Boca Esq
+        [150.0, 150.0, -125.0]       # Canto Boca Dir
+    ], dtype=np.float64)
+
+    focal_length = 1 * w
+    cam_matrix = np.array([
+        [focal_length, 0, w / 2],
+        [0, focal_length, h / 2],
         [0, 0, 1]
     ], dtype=np.float64)
-    dist_coeffs = np.zeros((4, 1), dtype=np.float64)
 
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-    detection_result = detector_inst.detect(mp_image)
+    dist_matrix = np.zeros((4, 1), dtype=np.float64)
 
-    if not detection_result.face_landmarks:
-        return None
+    success, rvec, tvec = cv2.solvePnP(face_3d, face_2d, cam_matrix, dist_matrix)
 
-    face_landmarks = detection_result.face_landmarks[0]
-    image_points_2d = np.array([
-        (face_landmarks[lm_id].x * img_w, face_landmarks[lm_id].y * img_h) 
-        for lm_id in LANDMARK_IDS
-    ], dtype=np.float64)
+    rmat, _ = cv2.Rodrigues(rvec)
+    angulos, _, _, _, _, _ = cv2.RQDecomp3x3(rmat)
 
-    success, rot_vec, trans_vec = cv2.solvePnP(
-        MODEL_POINTS_3D, image_points_2d, camera_matrix, dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE
-    )
+    pitch = angulos[0] 
+    yaw   = angulos[1] 
+    roll  = angulos[2] 
 
-    if success:
-        rot_mat, _ = cv2.Rodrigues(rot_vec)
-        gaze_dir_world = np.dot(rot_mat, np.array([0.0, 0.0, 1.0]))
-        cam_pos_world = trans_vec.reshape(3)
-        if gaze_dir_world[2] != 0:
-            t = -cam_pos_world[2] / gaze_dir_world[2]
-            return cam_pos_world + t * gaze_dir_world
-    return None
+    return pitch, yaw, roll, rvec, tvec, cam_matrix, dist_matrix
 
-def executar_calibracao_dinamica(cap, detector_inst):
-    global camera_offset_x_mm, camera_offset_y_mm
-    cv2.namedWindow("Calibracao", cv2.WND_PROP_FULLSCREEN)
-    cv2.setWindowProperty("Calibracao", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+# ─── FUNÇÃO 2: CONTROLADOR DO MOUSE (Corrigido) ──────────────────────────
+def mouse_mover():
+    global mouse_target
+    
+    while True:
+        if mouse_control_enabled:
+            with mouse_lock:
+                alvo_x, alvo_y = mouse_target
+                
+            # A leitura atual deve ficar DENTRO do loop para reconhecer uso manual
+            pos_atual_x, pos_atual_y = pyautogui.position()
+            
+            # Zona Morta: ignora tremores minúsculos
+            distancia = math.hypot(alvo_x - pos_atual_x, alvo_y - pos_atual_y)
+            if distancia > 2.0: 
+                try:
+                    pyautogui.moveTo(alvo_x, alvo_y)
+                except Exception:
+                    pass # Evita que a thread morra se houver algum erro de monitor
+                    
+        time.sleep(0.01)
 
-    amostras_x, amostras_y = [], []
-    frames_necessarios = 60
-    center_x, center_y = SCREEN_WIDTH_PX // 2, SCREEN_HEIGHT_PX // 2
+threading.Thread(target=mouse_mover, daemon=True).start()
 
-    while len(amostras_x) < frames_necessarios:
+# ─── PROGRAMA PRINCIPAL ──────────────────────────────────────────────────
+# OBS: Retorne aqui a sua URL da câmera se necessário
+cap = cv2.VideoCapture("http://192.168.1.9:4747/video")
+
+with FaceLandmarker.create_from_options(options) as landmarker:
+    while cap.isOpened():
         ret, frame = cap.read()
         if not ret: break
+
         frame = cv2.flip(frame, 1)
+        h, w, _ = frame.shape
 
-        canvas = np.zeros((SCREEN_HEIGHT_PX, SCREEN_WIDTH_PX, 3), dtype=np.uint8)
-        progresso = int((len(amostras_x) / frames_necessarios) * 100)
-        
-        cv2.circle(canvas, (center_x, center_y), 25, (0, 0, 255), -1)
-        cv2.circle(canvas, (center_x, center_y), 5, (255, 255, 255), -1)
-        cv2.putText(canvas, f"Olhe para o alvo: {progresso}%", (center_x - 150, center_y - 50),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        result = landmarker.detect(mp_image)
 
-        ponto = estimar_intersecao_bruta_mm(frame, detector_inst)
-        if ponto is not None:
-            amostras_x.append(ponto[0])
-            amostras_y.append(ponto[1])
-            cv2.circle(canvas, (center_x, center_y), 25, (0, 255, 0), -1)
+        if result.face_landmarks:
+            face_landmarks = result.face_landmarks[0]
+            
+            pitch, yaw, roll, rvec, tvec, cam_matrix, dist_matrix = calcular_angulos_solvepnp(face_landmarks, w, h)
 
-        cv2.imshow("Calibracao", canvas)
-        if cv2.waitKey(1) & 0xFF == 27: break
+            if primeiro_frame:
+                yaw_suavizado = yaw
+                pitch_suavizado = pitch
+                primeiro_frame = False
+            else:
+                yaw_suavizado = (yaw * suavizacao) + (yaw_suavizado * (1.0 - suavizacao))
+                pitch_suavizado = (pitch * suavizacao) + (pitch_suavizado * (1.0 - suavizacao))
 
-    cv2.destroyWindow("Calibracao")
+            yaw_calibrado = yaw_suavizado - offset_yaw
+            pitch_calibrado = pitch_suavizado - offset_pitch
 
-    if len(amostras_x) >= frames_necessarios:
-        camera_offset_x_mm = float(np.mean(amostras_x))
-        camera_offset_y_mm = float(np.mean(amostras_y))
-        with open(CONFIG_FILE, 'w') as f:
-            json.dump({"offset_x_mm": camera_offset_x_mm, "offset_y_mm": camera_offset_y_mm}, f)
+            # Sensibilidade: Quantos graus de movimento cobrem a tela toda?
+            sensibilidade_yaw = 20.0   
+            sensibilidade_pitch = 15.0 
 
-# =====================================================================
-# 4. LOOP PRINCIPAL
-# =====================================================================
-url = 'http://192.168.1.7:4747/video'
-cap = cv2.VideoCapture(url)
+            # Para inverter o sentido do mouse, nós invertemos o SEGUNDO colchete (os pixels da tela)
+            screen_x = int(np.interp(yaw_calibrado, [-sensibilidade_yaw, sensibilidade_yaw], [0, MONITOR_WIDTH]))
+            screen_y = int(np.interp(pitch_calibrado, [-sensibilidade_pitch, sensibilidade_pitch], [MONITOR_HEIGHT, 0]))
 
-if not os.path.exists(CONFIG_FILE) and cap.isOpened():
-    executar_calibracao_dinamica(cap, detector)
+            # Trava matemática para o cálculo nunca dar erro enviando coordenadas fantasmas
+            screen_x = max(0, min(MONITOR_WIDTH, screen_x))
+            screen_y = max(0, min(MONITOR_HEIGHT, screen_y))
 
-while cap.isOpened():
-    ret, frame = cap.read()
-    if not ret: break
+            if mouse_control_enabled:
+                with mouse_lock:
+                    mouse_target[0] = screen_x
+                    mouse_target[1] = screen_y
 
-    frame = cv2.flip(frame, 1)
-    img_h, img_w, _ = frame.shape
+            # Visualização do Eixo 3D
+            ponto_nariz_2d = (int(face_landmarks[1].x * w), int(face_landmarks[1].y * h))
+            tamanho_eixo = 300.0
+            eixos_3d = np.float32([[tamanho_eixo, 0, 0], [0, tamanho_eixo, 0], [0, 0, tamanho_eixo]])
+            eixos_2d, _ = cv2.projectPoints(eixos_3d, rvec, tvec, cam_matrix, dist_matrix)
+            
+            p2_x = tuple(np.round(eixos_2d[0].ravel()).astype(int))
+            p2_y = tuple(np.round(eixos_2d[1].ravel()).astype(int))
+            p2_z = tuple(np.round(eixos_2d[2].ravel()).astype(int))
+            
+            cv2.line(frame, ponto_nariz_2d, p2_x, (255, 0, 0), 3) # Eixo X
+            cv2.line(frame, ponto_nariz_2d, p2_y, (0, 255, 0), 3) # Eixo Y
+            cv2.line(frame, ponto_nariz_2d, p2_z, (0, 0, 255), 3) # Eixo Z (Nariz)
+            
+            cv2.putText(frame, f"Yaw: {yaw_calibrado:.1f}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.putText(frame, f"Pitch: {pitch_calibrado:.1f}", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.putText(frame, "Mouse: ATIVADO" if mouse_control_enabled else "Mouse: PAUSADO", (20, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255) if not mouse_control_enabled else (0, 255, 0), 2)
 
-    camera_matrix = np.array([[img_w, 0, img_w / 2], [0, img_w, img_h / 2], [0, 0, 1]], dtype=np.float64)
-    dist_coeffs = np.zeros((4, 1), dtype=np.float64)
+        cv2.imshow("TCC Head Tracker (SolvePnP)", frame)
 
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-    res = detector.detect(mp_image)
+        if keyboard.is_pressed('f7'):
+            mouse_control_enabled = not mouse_control_enabled
+            time.sleep(0.3)
 
-    if res.face_landmarks:
-        lms = res.face_landmarks[0]
-        pts_2d = np.array([(lms[i].x * img_w, lms[i].y * img_h) for i in LANDMARK_IDS], dtype=np.float64)
-
-        success, rot_vec, trans_vec = cv2.solvePnP(
-            MODEL_POINTS_3D, pts_2d, camera_matrix, dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE
-        )
-
-        if success:
-            # --- Visualização 3D (Eixos e Gaze Ray) ---
-            nose_2d, _ = cv2.projectPoints(np.array([(0.0, 0.0, 0.0)]), rot_vec, trans_vec, camera_matrix, dist_coeffs)
-            axis_2d, _ = cv2.projectPoints(AXIS_3D, rot_vec, trans_vec, camera_matrix, dist_coeffs)
-
-            p_nariz = (int(nose_2d[0][0][0]), int(nose_2d[0][0][1]))
-            p_z = (int(axis_2d[2][0][0]), int(axis_2d[2][0][1]))
-
-            cv2.arrowedLine(frame, p_nariz, p_z, (255, 255, 0), 3, tipLength=0.2)
-            cv2.line(frame, p_nariz, (int(axis_2d[0][0][0]), int(axis_2d[0][0][1])), (0, 0, 255), 2)
-            cv2.line(frame, p_nariz, (int(axis_2d[1][0][0]), int(axis_2d[1][0][1])), (0, 255, 0), 2)
-
-            for pt in pts_2d:
-                cv2.circle(frame, (int(pt[0]), int(pt[1])), 3, (0, 255, 255), -1)
-
-            # --- Projeção na Tela com Offset ---
-            rot_mat, _ = cv2.Rodrigues(rot_vec)
-            gaze_world = np.dot(rot_mat, np.array([0.0, 0.0, 1.0]))
-            cam_pos = trans_vec.reshape(3)
-
-            if gaze_world[2] != 0:
-                t = -cam_pos[2] / gaze_world[2]
-                intersection = cam_pos + t * gaze_world
-
-                x_mm = intersection[0] - camera_offset_x_mm
-                y_mm = intersection[1] - camera_offset_y_mm
-
-                x_px = int(((x_mm + (SCREEN_WIDTH_MM / 2)) / SCREEN_WIDTH_MM) * SCREEN_WIDTH_PX)
-                y_px = int((((SCREEN_HEIGHT_MM / 2) - y_mm) / SCREEN_HEIGHT_MM) * SCREEN_HEIGHT_PX)
-
-                x_px = max(0, min(SCREEN_WIDTH_PX, x_px))
-                y_px = max(0, min(SCREEN_HEIGHT_PX, y_px))
-
-                cv2.putText(frame, f"Tela: ({x_px}, {y_px})", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-
-    cv2.putText(frame, "Pressione 'C' para calibrar | 'Q' para sair", (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
-    cv2.imshow('Eye Tracker 3D', frame)
-
-    key = cv2.waitKey(1) & 0xFF
-    if key == ord('q'): break
-    elif key == ord('c'): executar_calibracao_dinamica(cap, detector)
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            break
+        elif key == ord('c'):
+            offset_yaw = yaw_suavizado
+            offset_pitch = pitch_suavizado
+            print("Calibrado para o centro!")
 
 cap.release()
 cv2.destroyAllWindows()
