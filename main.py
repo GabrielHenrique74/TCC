@@ -1,152 +1,122 @@
-import os
 import cv2
 import mediapipe as mp
 import numpy as np
 import pyautogui
 # from sklearn.linear_model import LinearRegression
+import math
+import threading
+import time
+import keyboard
 from mediapipe.tasks import python
 from mediapipe.tasks.python.vision import FaceLandmarker, FaceLandmarkerOptions
 from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTaskRunningMode
 
-os.system("cls")
+# ─── CORREÇÃO CRÍTICA DO PYAUTOGUI ───────────────────────────────────────
+pyautogui.PAUSE = 0          # Remove o delay de 0.1s (ESSENCIAL para fluidez)
+pyautogui.FAILSAFE = False   # Impede que a thread morra se bater nos cantos da tela
+
 
 CAMERA_URL   = "http://192.168.0.133:4747/video"
 NARIZ        = 1
 QUEIXO       = 152
 AMPLIFICACAO = 15  # ← ajuste aqui para testar valores diferentes
 ALPHA        = 0.10  # ← suavização do movimento (0.1 = mais suave, 0.3 = mais rápido)
+PESO_IRIS    = 1.0   # Definição necessária para as funções abaixo
 
-# Índices dos cantos dos olhos (MediaPipe Face Mesh)
-OLHO_ESQ_INTERNO = 133
-OLHO_ESQ_EXTERNO = 33
-OLHO_ESQ_TOPO    = 159
-OLHO_ESQ_BASE    = 145
+# ─── CONFIGURAÇÕES DO MONITOR E MOUSE ────────────────────────────────────
+MONITOR_WIDTH, MONITOR_HEIGHT = pyautogui.size()
+CENTER_X = MONITOR_WIDTH // 2
+CENTER_Y = MONITOR_HEIGHT // 2
+mouse_control_enabled = True
 
-OLHO_DIR_INTERNO = 362
-OLHO_DIR_EXTERNO = 263
-OLHO_DIR_TOPO    = 386
-OLHO_DIR_BASE    = 374
 
-# Centros das íris
-IRIS_ESQ = 468
-IRIS_DIR = 473
+# Threads e compartilhamento de variáveis
+mouse_target = [CENTER_X, CENTER_Y]
+mouse_lock = threading.Lock()
 
-PESO_IRIS = 3.0  # ← íris terá 3x mais influência que nariz
+# Variáveis de calibração e suavização
+offset_yaw = 0.0
+offset_pitch = 0.0
 
-PONTOS_TELA = [
-    (0, 0),  # canto superior esquerdo
-    (1, 0),  # canto superior direito
-    (0.5, 0.5),  # centro
-    (0, 1),  # canto inferior esquerdo
-    (1, 1),  # canto inferior direito
-]
+# EMA (Exponential Moving Average) para suavizar sem gerar delay
+suavizacao = 0.4
+yaw_suavizado = 0.0
+pitch_suavizado = 0.0
+primeiro_frame = True
 
+# ─── CONFIGURAÇÕES DO MEDIAPIPE ──────────────────────────────────────────
 options = FaceLandmarkerOptions(
     base_options=python.BaseOptions(model_asset_path="face_landmarker.task"),
     running_mode=VisionTaskRunningMode.IMAGE,
-    num_faces=1,
-    output_face_blendshapes=False,
-    output_facial_transformation_matrixes=False
+    num_faces=1
 )
 
-def get_iris_relativa(landmarks):
-    """
-    Calcula a posição da íris relativa ao contorno de cada olho.
-    Retorna valores entre 0.0 e 1.0 (média dos dois olhos).
-    0.5, 0.5 = olhando para o centro.
-    """
-    # --- olho esquerdo ---
-    esq_interno = landmarks[OLHO_ESQ_INTERNO]
-    esq_externo = landmarks[OLHO_ESQ_EXTERNO]
-    esq_topo    = landmarks[OLHO_ESQ_TOPO]
-    esq_base    = landmarks[OLHO_ESQ_BASE]
-    iris_esq    = landmarks[IRIS_ESQ]
+# ─── FUNÇÃO 1: CALCULAR ÂNGULOS COM SOLVEPNP ─────────────────────────────
+def calcular_angulos_solvepnp(face_landmarks, w, h):
+    face_2d = np.array([
+        [face_landmarks[1].x * w, face_landmarks[1].y * h],     # Ponta do Nariz
+        [face_landmarks[152].x * w, face_landmarks[152].y * h], # Queixo
+        [face_landmarks[33].x * w, face_landmarks[33].y * h],   # Canto Externo Olho Esq
+        [face_landmarks[263].x * w, face_landmarks[263].y * h], # Canto Externo Olho Dir
+        [face_landmarks[61].x * w, face_landmarks[61].y * h],   # Canto Boca Esq
+        [face_landmarks[291].x * w, face_landmarks[291].y * h]  # Canto Boca Dir
+    ], dtype=np.float64)
 
-    largura_esq = esq_externo.x - esq_interno.x
-    altura_esq  = esq_base.y   - esq_topo.y
+    # Modelo Genérico 3D Corrigido (No OpenCV, Y positivo é para BAIXO)
+    face_3d = np.array([
+        [0.0, 0.0, 0.0],             # Ponta do Nariz
+        [0.0, 330.0, -65.0],         # Queixo (Baixo)
+        [-225.0, -170.0, -135.0],    # Canto Olho Esq (Cima, Esquerda)
+        [225.0, -170.0, -135.0],     # Canto Olho Dir (Cima, Direita)
+        [-150.0, 150.0, -125.0],     # Canto Boca Esq
+        [150.0, 150.0, -125.0]       # Canto Boca Dir
+    ], dtype=np.float64)
 
-    iris_esq_x = (iris_esq.x - esq_interno.x) / (largura_esq + 1e-6)
-    iris_esq_y = (iris_esq.y - esq_topo.y)    / (altura_esq  + 1e-6)
+    focal_length = 1 * w
+    cam_matrix = np.array([
+        [focal_length, 0, w / 2],
+        [0, focal_length, h / 2],
+        [0, 0, 1]
+    ], dtype=np.float64)
 
-    # --- olho direito ---
-    dir_interno = landmarks[OLHO_DIR_INTERNO]
-    dir_externo = landmarks[OLHO_DIR_EXTERNO]
-    dir_topo    = landmarks[OLHO_DIR_TOPO]
-    dir_base    = landmarks[OLHO_DIR_BASE]
-    iris_dir    = landmarks[IRIS_DIR]
+    dist_matrix = np.zeros((4, 1), dtype=np.float64)
 
-    largura_dir = dir_externo.x - dir_interno.x
-    altura_dir  = dir_base.y   - dir_topo.y
+    success, rvec, tvec = cv2.solvePnP(face_3d, face_2d, cam_matrix, dist_matrix)
 
-    iris_dir_x = (iris_dir.x - dir_interno.x) / (largura_dir + 1e-6)
-    iris_dir_y = (iris_dir.y - dir_topo.y)    / (altura_dir  + 1e-6)
+    rmat, _ = cv2.Rodrigues(rvec)
+    angulos, _, _, _, _, _ = cv2.RQDecomp3x3(rmat)
 
-    iris_esq_x = (iris_esq.x - esq_interno.x) / (largura_esq + 1e-6)
-    iris_esq_y = (iris_esq.y - esq_topo.y)    / (altura_esq  + 1e-6)
+    pitch = angulos[0] 
+    yaw   = angulos[1] 
+    roll  = angulos[2] 
 
-    media_x = (iris_esq_x + iris_dir_x) / 2
-    media_y = (iris_esq_y + iris_dir_y) / 2
+    return pitch, yaw, roll, rvec, tvec, cam_matrix, dist_matrix
 
-    # ← inverte Y: olhar para baixo = valor maior (intuitivo)
-    return media_x, 1.0 - media_y
-    # Média dos dois olhos
-    media_x = (iris_esq_x + iris_dir_x) / 2
-    media_y = (iris_esq_y + iris_dir_y) / 2
-
-    return media_x, media_y
-
-def get_posicao(frame, landmarker):
-    """Retorna posição do nariz, inclinação da cabeça e posição relativa da íris."""
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-    result = landmarker.detect(mp_image)
-
-    if not result.face_landmarks:
-        return None, None, None, None, None
-
-    landmarks    = result.face_landmarks[0]
-    nariz_x      = landmarks[NARIZ].x
-    nariz_y      = landmarks[NARIZ].y
-    inclinacao_y = landmarks[QUEIXO].y - landmarks[NARIZ].y
-
-    # Íris relativa ao contorno do olho
-    iris_x, iris_y = get_iris_relativa(landmarks)
-
-    return nariz_x, nariz_y, inclinacao_y, iris_x * PESO_IRIS, iris_y * PESO_IRIS
-
-def coletar_calibracao(cap, landmarker, ponto_tela):
-    """Mostra o alvo fullscreen, espera 2s e coleta posição do nariz + íris."""
-    screen_w, screen_h = pyautogui.size()
-    alvo_x = int(ponto_tela[0] * screen_w)
-    alvo_y = int(ponto_tela[1] * screen_h)
-
-    cv2.namedWindow("Calibracao", cv2.WND_PROP_FULLSCREEN)
-    cv2.setWindowProperty("Calibracao", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-
-    inicio = cv2.getTickCount()
+# ─── FUNÇÃO 2: CONTROLADOR DO MOUSE (Corrigido) ──────────────────────────
+def mouse_mover():
+    global mouse_target
+    
     while True:
-        ret, frame = cap.read()
-        if not ret or frame is None:
-            continue
+        if mouse_control_enabled:
+            with mouse_lock:
+                alvo_x, alvo_y = mouse_target
+                
+            # A leitura atual deve ficar DENTRO do loop para reconhecer uso manual
+            pos_atual_x, pos_atual_y = pyautogui.position()
+            
+            # Zona Morta: ignora tremores minúsculos
+            distancia = math.hypot(alvo_x - pos_atual_x, alvo_y - pos_atual_y)
+            if distancia > 2.0: 
+                try:
+                    pyautogui.moveTo(alvo_x, alvo_y)
+                except Exception:
+                    pass # Evita que a thread morra se houver algum erro de monitor
+                    
+        time.sleep(0.01)
 
-        frame = cv2.flip(frame, 1)
+threading.Thread(target=mouse_mover, daemon=True).start()
 
-        tela = np.zeros((screen_h, screen_w, 3), dtype=np.uint8)
-        cv2.circle(tela, (alvo_x, alvo_y), 20, (0, 255, 0), -1)
-        cv2.circle(tela, (alvo_x, alvo_y), 25, (255, 255, 255), 2)
-        cv2.putText(tela, "Olhe para o ponto verde e aguarde",
-                    (screen_w//2 - 300, screen_h - 50),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-
-        cv2.imshow("Calibracao", tela)
-        cv2.waitKey(1)
-
-        tempo = (cv2.getTickCount() - inicio) / cv2.getTickFrequency()
-        if tempo >= 2.0:
-            nx, ny, inc, iris_x, iris_y = get_posicao(frame, landmarker)
-            cv2.destroyWindow("Calibracao")
-            return nx, ny, inc, iris_x, iris_y
-
+# ─── FUNÇÕES AUXILIARES DE MODELO E QUADRANTE ───────────────────────────
 def criar_modelo_calibracao(pontos_nariz, pontos_tela):
     nariz_array = np.array(pontos_nariz)
     tela_array = np.array(pontos_tela)
@@ -192,79 +162,90 @@ def get_quadrante(tela_x, tela_y):
     else:
         return 3  # inferior direito
 
-# ── programa principal ──────────────────────────────────────────
-
+# ─── PROGRAMA PRINCIPAL ──────────────────────────────────────────────────
 screen_w, screen_h = pyautogui.size()
-cap = cv2.VideoCapture(CAMERA_URL)
 pontos_nariz = []
 pontos_tela_coletados = []
 modelo_x = modelo_y = medias = None
 
+cap = cv2.VideoCapture(CAMERA_URL)
+
 with FaceLandmarker.create_from_options(options) as landmarker:
-
-    # fase 1 — calibração
-    print("Iniciando calibração...")
-    print(f"Amplificação: {AMPLIFICACAO} | Alpha: {ALPHA}")
-    for ponto in PONTOS_TELA:
-        print(f"Olhe para o ponto {ponto}")
-        nx, ny, inc, iris_x, iris_y = coletar_calibracao(cap, landmarker, ponto)
-
-        if nx is not None:
-            pontos_nariz.append([nx, ny, inc, iris_x, iris_y])  # 5 features
-            pontos_tela_coletados.append(list(ponto))
-            print(f"  nariz: ({nx:.4f}, {ny:.4f}) | inc: {inc:.4f} | íris: ({iris_x:.4f}, {iris_y:.4f})")
-        else:
-            print("  rosto não detectado, pulando ponto")
-
-    if len(pontos_nariz) >= 3:
-        modelo_x, modelo_y, medias = criar_modelo_calibracao(pontos_nariz, pontos_tela_coletados)
-        print("Calibração concluída!")
-    else:
-        print("Poucos pontos coletados, calibração falhou")
-
-    # fase 2 — loop principal
-    smooth_x, smooth_y = 0.5, 0.5
-
-    cv2.namedWindow("Gaze", cv2.WND_PROP_FULLSCREEN)
-    cv2.setWindowProperty("Gaze", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-
     while cap.isOpened():
         ret, frame = cap.read()
-        if not ret or frame is None:
-            continue
+        if not ret: break
 
         frame = cv2.flip(frame, 1)
-        nx, ny, inc, iris_x, iris_y = get_posicao(frame, landmarker)
+        h, w, _ = frame.shape
 
-        tela = np.zeros((screen_h, screen_w, 3), dtype=np.uint8)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        result = landmarker.detect(mp_image)
 
-        if nx is not None and modelo_x is not None:
-            tela_x, tela_y = prever_posicao_tela(
-                nx, ny, inc, iris_x, iris_y, modelo_x, modelo_y, medias
-            )
+        if result.face_landmarks:
+            face_landmarks = result.face_landmarks[0]
+            
+            pitch, yaw, roll, rvec, tvec, cam_matrix, dist_matrix = calcular_angulos_solvepnp(face_landmarks, w, h)
 
-            smooth_x = ALPHA * tela_x + (1 - ALPHA) * smooth_x
-            smooth_y = ALPHA * tela_y + (1 - ALPHA) * smooth_y
+            if primeiro_frame:
+                yaw_suavizado = yaw
+                pitch_suavizado = pitch
+                primeiro_frame = False
+            else:
+                yaw_suavizado = (yaw * suavizacao) + (yaw_suavizado * (1.0 - suavizacao))
+                pitch_suavizado = (pitch * suavizacao) + (pitch_suavizado * (1.0 - suavizacao))
 
-            quadrante = get_quadrante(smooth_x, smooth_y)
+            yaw_calibrado = yaw_suavizado - offset_yaw
+            pitch_calibrado = pitch_suavizado - offset_pitch
 
-            gaze_px = int(smooth_x * screen_w)
-            gaze_py = int(smooth_y * screen_h)
+            # Sensibilidade: Quantos graus de movimento cobrem a tela toda?
+            sensibilidade_yaw = 20.0   
+            sensibilidade_pitch = 15.0 
 
-            cv2.circle(tela, (gaze_px, gaze_py), 40, (0, 255, 0), 2)
-            cv2.circle(tela, (gaze_px, gaze_py), 5,  (0, 255, 0), -1)
-            cv2.putText(tela, f"Quadrante: {quadrante}",
-                        (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-            cv2.putText(tela, f"nariz: ({nx:.3f}, {ny:.3f})",
-                        (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
-            cv2.putText(tela, f"iris:  ({iris_x:.3f}, {iris_y:.3f})",
-                        (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
-            cv2.putText(tela, f"amp: {AMPLIFICACAO} | alpha: {ALPHA}",
-                        (10, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+            # Para inverter o sentido do mouse, nós invertemos o SEGUNDO colchete (os pixels da tela)
+            screen_x = int(np.interp(yaw_calibrado, [-sensibilidade_yaw, sensibilidade_yaw], [0, MONITOR_WIDTH]))
+            screen_y = int(np.interp(pitch_calibrado, [-sensibilidade_pitch, sensibilidade_pitch], [MONITOR_HEIGHT, 0]))
 
-        cv2.imshow("Gaze", tela)
-        if cv2.waitKey(1) & 0xFF == ord('q'):
+            # Trava matemática para o cálculo nunca dar erro enviando coordenadas fantasmas
+            screen_x = max(0, min(MONITOR_WIDTH, screen_x))
+            screen_y = max(0, min(MONITOR_HEIGHT, screen_y))
+
+            if mouse_control_enabled:
+                with mouse_lock:
+                    mouse_target[0] = screen_x
+                    mouse_target[1] = screen_y
+
+            # Visualização do Eixo 3D
+            ponto_nariz_2d = (int(face_landmarks[1].x * w), int(face_landmarks[1].y * h))
+            tamanho_eixo = 300.0
+            eixos_3d = np.float32([[tamanho_eixo, 0, 0], [0, tamanho_eixo, 0], [0, 0, tamanho_eixo]])
+            eixos_2d, _ = cv2.projectPoints(eixos_3d, rvec, tvec, cam_matrix, dist_matrix)
+            
+            p2_x = tuple(np.round(eixos_2d[0].ravel()).astype(int))
+            p2_y = tuple(np.round(eixos_2d[1].ravel()).astype(int))
+            p2_z = tuple(np.round(eixos_2d[2].ravel()).astype(int))
+            
+            cv2.line(frame, ponto_nariz_2d, p2_x, (255, 0, 0), 3) # Eixo X
+            cv2.line(frame, ponto_nariz_2d, p2_y, (0, 255, 0), 3) # Eixo Y
+            cv2.line(frame, ponto_nariz_2d, p2_z, (0, 0, 255), 3) # Eixo Z (Nariz)
+            
+            cv2.putText(frame, f"Yaw: {yaw_calibrado:.1f}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.putText(frame, f"Pitch: {pitch_calibrado:.1f}", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.putText(frame, "Mouse: ATIVADO" if mouse_control_enabled else "Mouse: PAUSADO", (20, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255) if not mouse_control_enabled else (0, 255, 0), 2)
+
+        cv2.imshow("TCC Head Tracker (SolvePnP)", frame)
+
+        if keyboard.is_pressed('f7'):
+            mouse_control_enabled = not mouse_control_enabled
+            time.sleep(0.3)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
             break
+        elif key == ord('c'):
+            offset_yaw = yaw_suavizado
+            offset_pitch = pitch_suavizado
+            print("Calibrado para o centro!")
 
 cap.release()
 cv2.destroyAllWindows()

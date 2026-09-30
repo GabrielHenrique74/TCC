@@ -1,0 +1,4 @@
+Natureza: 
+Objetivos: Exploratoria
+Abordagem: Quantitativa
+Proc Tecnicos: Estudo de caso
