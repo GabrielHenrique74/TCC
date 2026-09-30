@@ -3,14 +3,14 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import pyautogui
-from sklearn.linear_model import LinearRegression
+# from sklearn.linear_model import LinearRegression
 from mediapipe.tasks import python
 from mediapipe.tasks.python.vision import FaceLandmarker, FaceLandmarkerOptions
 from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTaskRunningMode
 
 os.system("cls")
 
-CAMERA_URL   = "http://192.168.10.127:4747/video"
+CAMERA_URL   = "http://192.168.0.133:4747/video"
 NARIZ        = 1
 QUEIXO       = 152
 AMPLIFICACAO = 15  # ← ajuste aqui para testar valores diferentes
@@ -149,7 +149,7 @@ def coletar_calibracao(cap, landmarker, ponto_tela):
 
 def criar_modelo_calibracao(pontos_nariz, pontos_tela):
     nariz_array = np.array(pontos_nariz)
-    tela_array  = np.array(pontos_tela)
+    tela_array = np.array(pontos_tela)
 
     medias = nariz_array.mean(axis=0)
 
@@ -157,18 +157,28 @@ def criar_modelo_calibracao(pontos_nariz, pontos_tela):
     nariz_norm[:, 3] *= PESO_IRIS
     nariz_norm[:, 4] *= PESO_IRIS
 
-    modelo_x = LinearRegression().fit(nariz_norm, tela_array[:, 0])
-    modelo_y = LinearRegression().fit(nariz_norm, tela_array[:, 1])
+    # Termo constante (intercept)
+    X = np.hstack([nariz_norm, np.ones((nariz_norm.shape[0], 1))])
 
-    return modelo_x, modelo_y, medias
+    # Mínimos quadrados via NumPy (não precisa de DLLs do SciPy)
+    coef_x, _, _, _ = np.linalg.lstsq(X, tela_array[:, 0], rcond=None)
+    coef_y, _, _, _ = np.linalg.lstsq(X, tela_array[:, 1], rcond=None)
 
-def prever_posicao_tela(nx, ny, inc, iris_x, iris_y, modelo_x, modelo_y, medias):
-    """Converte [nariz + íris] para posição na tela."""
-    entrada      = np.array([[nx, ny, inc, iris_x, iris_y]])
+    return coef_x, coef_y, medias
+
+
+def prever_posicao_tela(nx, ny, inc, iris_x, iris_y, coef_x, coef_y, medias):
+    """Converte [nariz + íris] para posição na tela usando NumPy."""
+    entrada = np.array([[nx, ny, inc, iris_x, iris_y]])
     entrada_norm = (entrada - medias) * AMPLIFICACAO
 
-    tela_x = float(np.clip(modelo_x.predict(entrada_norm)[0], 0.0, 1.0))
-    tela_y = float(np.clip(modelo_y.predict(entrada_norm)[0], 0.0, 1.0))
+    X_in = np.append(entrada_norm[0], 1.0)
+
+    pred_x = np.dot(X_in, coef_x)
+    pred_y = np.dot(X_in, coef_y)
+
+    tela_x = float(np.clip(pred_x, 0.0, 1.0))
+    tela_y = float(np.clip(pred_y, 0.0, 1.0))
     return tela_x, tela_y
 
 def get_quadrante(tela_x, tela_y):
