@@ -16,7 +16,7 @@ pyautogui.PAUSE = 0          # Remove o delay de 0.1s (ESSENCIAL para fluidez)
 pyautogui.FAILSAFE = False   # Impede que a thread morra se bater nos cantos da tela
 
 
-CAMERA_URL   = "http://192.168.0.133:4747/video"
+CAMERA_URL = "http://192.168.0.133:4747/video"
 NARIZ        = 1
 QUEIXO       = 152
 AMPLIFICACAO = 15  # ← ajuste aqui para testar valores diferentes
