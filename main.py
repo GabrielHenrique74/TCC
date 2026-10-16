@@ -2,6 +2,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import pyautogui
+# from sklearn.linear_model import LinearRegression
 import math
 import threading
 import time
@@ -15,11 +16,20 @@ from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTa
 pyautogui.PAUSE = 0          # Remove o delay de 0.1s (ESSENCIAL para fluidez)
 pyautogui.FAILSAFE = False   # Impede que a thread morra se bater nos cantos da tela
 
+
+CAMERA_URL = "http://192.168.0.133:4747/video"
+NARIZ        = 1
+QUEIXO       = 152
+AMPLIFICACAO = 15  # ← ajuste aqui para testar valores diferentes
+ALPHA        = 0.10  # ← suavização do movimento (0.1 = mais suave, 0.3 = mais rápido)
+PESO_IRIS    = 1.0   # Definição necessária para as funções abaixo
+
 # ─── CONFIGURAÇÕES DO MONITOR E MOUSE ────────────────────────────────────
 MONITOR_WIDTH, MONITOR_HEIGHT = pyautogui.size()
 CENTER_X = MONITOR_WIDTH // 2
 CENTER_Y = MONITOR_HEIGHT // 2
 mouse_control_enabled = True
+
 
 # Threads e compartilhamento de variáveis
 mouse_target = [CENTER_X, CENTER_Y]
@@ -107,9 +117,59 @@ def mouse_mover():
 
 threading.Thread(target=mouse_mover, daemon=True).start()
 
+# ─── FUNÇÕES AUXILIARES DE MODELO E QUADRANTE ───────────────────────────
+def criar_modelo_calibracao(pontos_nariz, pontos_tela):
+    nariz_array = np.array(pontos_nariz)
+    tela_array = np.array(pontos_tela)
+
+    medias = nariz_array.mean(axis=0)
+
+    nariz_norm = (nariz_array - medias) * AMPLIFICACAO
+    nariz_norm[:, 3] *= PESO_IRIS
+    nariz_norm[:, 4] *= PESO_IRIS
+
+    # Termo constante (intercept)
+    X = np.hstack([nariz_norm, np.ones((nariz_norm.shape[0], 1))])
+
+    # Mínimos quadrados via NumPy (não precisa de DLLs do SciPy)
+    coef_x, _, _, _ = np.linalg.lstsq(X, tela_array[:, 0], rcond=None)
+    coef_y, _, _, _ = np.linalg.lstsq(X, tela_array[:, 1], rcond=None)
+
+    return coef_x, coef_y, medias
+
+
+def prever_posicao_tela(nx, ny, inc, iris_x, iris_y, coef_x, coef_y, medias):
+    """Converte [nariz + íris] para posição na tela usando NumPy."""
+    entrada = np.array([[nx, ny, inc, iris_x, iris_y]])
+    entrada_norm = (entrada - medias) * AMPLIFICACAO
+
+    X_in = np.append(entrada_norm[0], 1.0)
+
+    pred_x = np.dot(X_in, coef_x)
+    pred_y = np.dot(X_in, coef_y)
+
+    tela_x = float(np.clip(pred_x, 0.0, 1.0))
+    tela_y = float(np.clip(pred_y, 0.0, 1.0))
+    return tela_x, tela_y
+
+def get_quadrante(tela_x, tela_y):
+    """Retorna o quadrante (0-3) baseado na posição na tela."""
+    if tela_x < 0.5 and tela_y < 0.5:
+        return 0  # superior esquerdo
+    elif tela_x >= 0.5 and tela_y < 0.5:
+        return 1  # superior direito
+    elif tela_x < 0.5 and tela_y >= 0.5:
+        return 2  # inferior esquerdo
+    else:
+        return 3  # inferior direito
+
 # ─── PROGRAMA PRINCIPAL ──────────────────────────────────────────────────
-# OBS: Retorne aqui a sua URL da câmera se necessário
-cap = cv2.VideoCapture("http://192.168.1.9:4747/video")
+screen_w, screen_h = pyautogui.size()
+pontos_nariz = []
+pontos_tela_coletados = []
+modelo_x = modelo_y = medias = None
+
+cap = cv2.VideoCapture(CAMERA_URL)
 
 with FaceLandmarker.create_from_options(options) as landmarker:
     while cap.isOpened():
