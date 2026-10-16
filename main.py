@@ -11,6 +11,7 @@ from mediapipe.tasks.python.vision import FaceLandmarker, FaceLandmarkerOptions
 from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTaskRunningMode
 
 # ─── CORREÇÃO CRÍTICA DO PYAUTOGUI ───────────────────────────────────────
+
 pyautogui.PAUSE = 0          # Remove o delay de 0.1s (ESSENCIAL para fluidez)
 pyautogui.FAILSAFE = False   # Impede que a thread morra se bater nos cantos da tela
 
