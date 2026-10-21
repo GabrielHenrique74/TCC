@@ -14,7 +14,7 @@ from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTa
 # =========================================================================
 
 # 1. Configurações da Câmera
-CAMERA_URL = 0  # Usa 0 para webcam nativa
+CAMERA_URL = 1  # Usa 0 para webcam nativa
 
 # 2. Sensibilidade do Movimento (Quanto menor o valor, mais rápido o mouse)
 SENSIBILIDADE_YAW = 18.0   # Horizontal (Direita-Esquerda)
@@ -33,6 +33,10 @@ FILTER_FREQ = 0.033        # Frequência esperada da webcam (1/30 FPS)
 KEY_SAIR = ord('q')        # Encerra o programa
 KEY_CALIBRAR = ord('c')    # Define o centro atual da tela
 KEY_TOGGLE_MOUSE = ord('m')# Pausa/Despausa o controle do mouse
+
+# 6. Configurações de Clique (EAR - Piscar de Olhos)
+EAR_THRESHOLD = 0.18      # Abaixo deste valor o olho é considerado fechado
+CONSEC_FRAMES = 3         # Quantidade de frames seguidos piscado para disparar o clique
 
 # =========================================================================
 
@@ -55,6 +59,7 @@ mouse_lock = threading.Lock()
 offset_yaw = 0.0
 offset_pitch = 0.0
 running = True
+blink_counter = 0
 
 # ─── FILTRO ADAPTATIVO (ONE EURO FILTER) ─────────────────────────────────
 class OneEuroFilter:
@@ -95,6 +100,14 @@ options = FaceLandmarkerOptions(
     running_mode=VisionTaskRunningMode.IMAGE,
     num_faces=1
 )
+
+# ─── FUNÇÃO 0: CALCULAR EAR (PISCAR DE OLHOS) ────────────────────────────
+def calcular_ear(face_landmarks, w, h, eye_indices):
+    pts = [np.array([face_landmarks[i].x * w, face_landmarks[i].y * h]) for i in eye_indices]
+    v1 = np.linalg.norm(pts[1] - pts[5])
+    v2 = np.linalg.norm(pts[2] - pts[4])
+    h_dist = np.linalg.norm(pts[0] - pts[3])
+    return (v1 + v2) / (2.0 * h_dist)
 
 # ─── FUNÇÃO 1: CALCULAR ÂNGULOS COM SOLVEPNP ─────────────────────────────
 def calcular_angulos_solvepnp(face_landmarks, w, h):
@@ -160,6 +173,9 @@ def mouse_mover():
 threading.Thread(target=mouse_mover, daemon=True).start()
 
 # ─── PROGRAMA PRINCIPAL ──────────────────────────────────────────────────
+
+# Garante a criação da janela com foco
+cv2.namedWindow("TCC Head Tracker (SolvePnP)", cv2.WINDOW_AUTOSIZE)
 cap = cv2.VideoCapture(CAMERA_URL, cv2.CAP_DSHOW)
 
 with FaceLandmarker.create_from_options(options) as landmarker:
@@ -202,6 +218,18 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                     mouse_target[0] = screen_x
                     mouse_target[1] = screen_y
 
+         # 5. Lógica de detecção de clique por piscar de olhos (Olho Esquerdo)
+            LEFT_EYE = [362, 385, 387, 263, 373, 380]
+            ear_esquerdo = calcular_ear(face_landmarks, w, h, LEFT_EYE)
+
+            if ear_esquerdo < EAR_THRESHOLD:
+                blink_counter += 1
+            else:
+                if blink_counter >= CONSEC_FRAMES:
+                    if mouse_control_enabled:
+                        pyautogui.click()
+                blink_counter = 0   
+
             # Visualização do Eixo 3D
             ponto_nariz_2d = (int(face_landmarks[1].x * w), int(face_landmarks[1].y * h))
             tamanho_eixo = 300.0
@@ -219,18 +247,23 @@ with FaceLandmarker.create_from_options(options) as landmarker:
             cv2.putText(frame, f"Yaw: {yaw_calibrado:.1f}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
             cv2.putText(frame, f"Pitch: {pitch_calibrado:.1f}", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
             cv2.putText(frame, "Mouse: ATIVADO" if mouse_control_enabled else "Mouse: PAUSADO", (20, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255) if not mouse_control_enabled else (0, 255, 0), 2)
+            cv2.putText(frame, f"EAR: {ear_esquerdo:.2f}", (20, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+
 
         cv2.imshow("TCC Head Tracker (SolvePnP)", frame)
 
-        # Controle de Atalhos
+       # Controle de Atalhos (Protegido contra erros de variável)
         key = cv2.waitKey(1) & 0xFF
         if key == KEY_SAIR:
             running = False
             break
         elif key == KEY_CALIBRAR:
-            offset_yaw = yaw
-            offset_pitch = pitch
-            print("Calibrado para o centro!")
+            if result.face_landmarks:
+                offset_yaw = yaw
+                offset_pitch = pitch
+                print("Calibrado para o centro!")
+            else:
+                print("Nenhum rosto detectado para calibrar.")
         elif key == KEY_TOGGLE_MOUSE:
             mouse_control_enabled = not mouse_control_enabled
                 
