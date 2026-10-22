@@ -1,0 +1,2 @@
+Ponto_ID,Alvo_X,Alvo_Y,Estimado_X,Estimado_Y,Erro_X_px,Erro_Y_px,Erro_Euclidiano_px,Yaw_Calibrado,Pitch_Calibrado,Roll,Arquivo_Foto
+1,432,270,1561,837,1129,567,1263.38,2.25,0.08,174.31,ponto_1_20261022_172941.jpg
