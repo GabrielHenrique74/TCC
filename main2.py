@@ -21,12 +21,12 @@ SENSIBILIDADE_YAW = 18.0   # Horizontal (Direita-Esquerda)
 SENSIBILIDADE_PITCH = 14.0 # Vertical (Cima-Baixo)
 
 # 3. Estabilidade do Mouse
-ZONA_MORTA_MOUSE = 0    # Distância mínima (em pixels) para o mouse se mover (evita tremor)
+ZONA_MORTA_MOUSE = 3.0    # Distância mínima (em pixels) para o mouse se mover (evita tremor)
 TAXA_ATUALIZACAO_MOUSE = 0.005 # Delay do thread do mouse em segundos (0.005s = 200Hz)
 
 # 4. Filtro Adaptativo (One Euro Filter)
 FILTER_MIN_CUTOFF = 0.005   # Controla o tremor quando o mouse está "parado" (menor = mais estável)
-FILTER_BETA = 0.005        # Controla o atraso quando a cabeça se move rápido (maior = mais rápido)
+FILTER_BETA = 0.02        # Controla o atraso quando a cabeça se move rápido (maior = mais rápido)
 FILTER_FREQ = 0.033        # Frequência esperada da webcam (1/30 FPS)
 
 # 5. Keybinds (Teclas de Atalho do OpenCV - Letras minúsculas)
