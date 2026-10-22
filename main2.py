@@ -17,7 +17,11 @@ from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTa
 # =========================================================================
 
 # 1. Configurações da Câmera
+<<<<<<< HEAD
 CAMERA_URL = "http://192.168.1.12:4747/video"  # Usa 0 para webcam nativa
+=======
+CAMERA_URL = 1  # Usa 0 para webcam nativa
+>>>>>>> c9268e2abe4889e9f14b9050264407b53ed79f2c
 
 # 2. Sensibilidade do Movimento (Quanto menor o valor, mais rápido o mouse)
 SENSIBILIDADE_YAW = 18.0   # Horizontal (Direita-Esquerda)
@@ -38,8 +42,15 @@ KEY_CALIBRAR = ord('c')    # Define o centro atual da tela / Inicia avaliação
 KEY_TOGGLE_MOUSE = ord('m')# Pausa/Despausa o controle do mouse
 
 # 6. Configurações de Clique (EAR - Piscar de Olhos)
+<<<<<<< HEAD
 EAR_THRESHOLD = 0.18       # Abaixo deste valor o olho é considerado fechado
 CONSEC_FRAMES = 3          # Quantidade de frames seguidos piscado para disparar o clique
+=======
+EAR_THRESHOLD = 0.18      # Abaixo deste valor o olho é considerado fechado
+CONSEC_FRAMES = 3         # Quantidade de frames seguidos piscado para disparar o clique
+
+# =========================================================================
+>>>>>>> c9268e2abe4889e9f14b9050264407b53ed79f2c
 
 # 7. Configurações da Avaliação de Precisão (Grade 3x3)
 TEMPO_POR_PONTO = 5.0      # Tempo em segundos olhando para cada ponto antes da foto
@@ -67,6 +78,7 @@ offset_yaw = 0.0
 offset_pitch = 0.0
 running = True
 blink_counter = 0
+<<<<<<< HEAD
 
 # Estados do Programa
 ESTADO_CALIBRACAO_INICIAL = 0
@@ -103,6 +115,8 @@ with open(caminho_csv, mode='w', newline='', encoding='utf-8') as f:
         "Yaw_Calibrado", "Pitch_Calibrado", "Roll", "Arquivo_Foto"
     ])
 
+=======
+>>>>>>> c9268e2abe4889e9f14b9050264407b53ed79f2c
 
 # ─── FILTRO ADAPTATIVO (ONE EURO FILTER) ─────────────────────────────────
 class OneEuroFilter:
@@ -258,6 +272,7 @@ def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, 
 
 # ─── PROGRAMA PRINCIPAL ──────────────────────────────────────────────────
 
+<<<<<<< HEAD
 # Cria a janela fullscreen de Calibração/Avaliação e a janela da câmera
 NOME_JANELA_CALIB = "Tela de Calibracao e Precisao"
 cv2.namedWindow(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN)
@@ -280,6 +295,11 @@ if not cap.isOpened():
 pitch = yaw = roll = 0.0
 yaw_calibrado = pitch_calibrado = 0.0
 screen_x, screen_y = CENTER_X, CENTER_Y
+=======
+# Garante a criação da janela com foco
+cv2.namedWindow("TCC Head Tracker (SolvePnP)", cv2.WINDOW_AUTOSIZE)
+cap = cv2.VideoCapture(CAMERA_URL, cv2.CAP_DSHOW)
+>>>>>>> c9268e2abe4889e9f14b9050264407b53ed79f2c
 
 with FaceLandmarker.create_from_options(options) as landmarker:
     while cap.isOpened():
@@ -323,7 +343,11 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                     mouse_target[0] = screen_x
                     mouse_target[1] = screen_y
 
+<<<<<<< HEAD
             # 5. Lógica de detecção de clique por piscar de olhos (Olho Esquerdo)
+=======
+         # 5. Lógica de detecção de clique por piscar de olhos (Olho Esquerdo)
+>>>>>>> c9268e2abe4889e9f14b9050264407b53ed79f2c
             LEFT_EYE = [362, 385, 387, 263, 373, 380]
             ear_esquerdo = calcular_ear(face_landmarks, w, h, LEFT_EYE)
 
@@ -353,6 +377,10 @@ with FaceLandmarker.create_from_options(options) as landmarker:
             cv2.putText(frame, f"Pitch: {pitch_calibrado:.1f}", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
             cv2.putText(frame, "Mouse: ATIVADO" if mouse_control_enabled else "Mouse: PAUSADO", (20, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255) if not mouse_control_enabled else (0, 255, 0), 2)
             cv2.putText(frame, f"EAR: {ear_esquerdo:.2f}", (20, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+<<<<<<< HEAD
+=======
+
+>>>>>>> c9268e2abe4889e9f14b9050264407b53ed79f2c
 
         # ─── GERENCIAMENTO DOS ESTADOS DE CALIBRAÇÃO E AVALIAÇÃO 3X3 ─────
         if estado_atual == ESTADO_CALIBRACAO_INICIAL:
@@ -405,12 +433,17 @@ with FaceLandmarker.create_from_options(options) as landmarker:
         # Exibe o feed da câmera
         cv2.imshow("TCC Head Tracker (SolvePnP)", frame)
 
+<<<<<<< HEAD
         # ─── CONTROLE DE ATALHOS ─────────────────────────────────────────
+=======
+       # Controle de Atalhos (Protegido contra erros de variável)
+>>>>>>> c9268e2abe4889e9f14b9050264407b53ed79f2c
         key = cv2.waitKey(1) & 0xFF
         if key == KEY_SAIR:
             running = False
             break
         elif key == KEY_CALIBRAR:
+<<<<<<< HEAD
             if rosto_detectado:
                 offset_yaw = yaw
                 offset_pitch = pitch
@@ -424,6 +457,12 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                     tempo_inicio_ponto = time.time()
                     estado_atual = ESTADO_GRADE_3X3
                     print("Iniciando avaliação de precisão 3x3 (5 segundos por ponto)...")
+=======
+            if result.face_landmarks:
+                offset_yaw = yaw
+                offset_pitch = pitch
+                print("Calibrado para o centro!")
+>>>>>>> c9268e2abe4889e9f14b9050264407b53ed79f2c
             else:
                 print("Nenhum rosto detectado para calibrar.")
         elif key == KEY_TOGGLE_MOUSE:
