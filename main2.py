@@ -17,7 +17,8 @@ from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTa
 # =========================================================================
 
 # 1. Configurações da Câmera
-CAMERA_URL = 0  # Usa 0 para webcam nativa
+# CAMERA_URL = 0  # Usa 0 para webcam nativa
+CAMERA_URL = "http://192.168.1.12:4747/video"
 
 # 2. Sensibilidade do Movimento (Quanto menor o valor, mais rápido o mouse)
 SENSIBILIDADE_YAW = 18.0   # Horizontal (Direita-Esquerda)
@@ -34,15 +35,18 @@ FILTER_FREQ = 0.033        # Frequência esperada da webcam (1/30 FPS)
 
 # 5. Keybinds (Teclas de Atalho do OpenCV - Letras minúsculas)
 KEY_SAIR = ord('q')        # Encerra o programa
-KEY_CALIBRAR = ord('c')    # Define o centro atual da tela / Inicia avaliação
+KEY_CALIBRAR = ord('c')    # Define o centro atual da tela
 KEY_TOGGLE_MOUSE = ord('m')# Pausa/Despausa o controle do mouse
+KEY_NOVO_TESTE = ord('t')  # Reinicia a tela de avaliação para gravar um novo teste em outra pasta
+KEYS_ENTER = (13, 10)      # Tecla ENTER (Inicia o teste 3x3 e dispara a contagem de cada ponto)
 
 # 6. Configurações de Clique (EAR - Piscar de Olhos)
 EAR_THRESHOLD = 0.18       # Abaixo deste valor o olho é considerado fechado
 CONSEC_FRAMES = 3          # Quantidade de frames seguidos piscado para disparar o clique
 
 # 7. Configurações da Avaliação de Precisão (Grade 3x3)
-TEMPO_POR_PONTO = 5.0      # Tempo em segundos olhando para cada ponto antes da foto
+TEMPO_POR_PONTO = 5.0      # Tempo total em segundos olhando para cada ponto
+AMOSTRAS_POR_PONTO = 10    # Quantidade de capturas salvas no CSV por ponto (1 a cada 0.5s)
 MARGEM_GRADE = 0.15        # Margem das bordas da tela para os pontos 3x3 (15%)
 PASTA_SAIDA = "dados_precisao_tcc"
 
@@ -65,6 +69,7 @@ mouse_lock = threading.Lock()
 # Variáveis de calibração e estado
 offset_yaw = 0.0
 offset_pitch = 0.0
+calibracao_realizada = False # Controla se o usuário já apertou 'C' pelo menos uma vez
 running = True
 blink_counter = 0
 
@@ -86,23 +91,49 @@ ys_grade = [
     int(MONITOR_HEIGHT * (1.0 - MARGEM_GRADE))
 ]
 PONTOS_3X3 = [(x, y) for y in ys_grade for x in xs_grade]
+
+# Controle de progresso de cada ponto na grade 3x3
 indice_ponto_atual = 0
 tempo_inicio_ponto = 0.0
-lado_janela_atual = None  # Controle para mover a janela apenas quando mudar o lado
+contagem_ativa = False       # Aguarda o usuário pressionar ENTER para iniciar os 5s
+amostras_coletadas = 0       # Conta quantas amostras (de 1 a 10) já foram salvas no ponto atual
+INTERVALO_AMOSTRA = TEMPO_POR_PONTO / AMOSTRAS_POR_PONTO
+lado_janela_atual = None     # Controle para mover a janela apenas quando mudar o lado
 
-# Preparação de diretório e arquivo CSV para catalogar os pontos
+# Variáveis de diretório do teste atual (criadas ao iniciar o teste com ENTER)
 os.makedirs(PASTA_SAIDA, exist_ok=True)
-timestamp_sessao = datetime.now().strftime("%Y%m%d_%H%M%S")
-caminho_csv = os.path.join(PASTA_SAIDA, f"catalogo_pontos_{timestamp_sessao}.csv")
+pasta_teste_atual = ""
+caminho_csv_atual = ""
+timestamp_sessao = ""
 
-with open(caminho_csv, mode='w', newline='', encoding='utf-8') as f:
-    writer = csv.writer(f)
-    writer.writerow([
-        "Ponto_ID", "Alvo_X", "Alvo_Y", 
-        "Estimado_X", "Estimado_Y", 
-        "Erro_X_px", "Erro_Y_px", "Erro_Euclidiano_px",
-        "Yaw_Calibrado", "Pitch_Calibrado", "Roll", "Arquivo_Foto"
-    ])
+def criar_pasta_teste(pasta_base):
+    """Cria uma subpasta exclusiva para o teste atual e inicializa seu arquivo CSV."""
+    os.makedirs(pasta_base, exist_ok=True)
+    
+    # Conta quantas pastas de teste já existem para numerar sequencialmente (teste_01, teste_02...)
+    pastas_existentes = [
+        d for d in os.listdir(pasta_base)
+        if os.path.isdir(os.path.join(pasta_base, d)) and d.startswith("teste_")
+    ]
+    num_teste = len(pastas_existentes) + 1
+    
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    nome_subpasta = f"teste_{num_teste:02d}_{ts}"
+    caminho_subpasta = os.path.join(pasta_base, nome_subpasta)
+    os.makedirs(caminho_subpasta, exist_ok=True)
+    
+    caminho_csv = os.path.join(caminho_subpasta, f"catalogo_pontos_{ts}.csv")
+    with open(caminho_csv, mode='w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "Ponto_ID", "Amostra_ID", "Tempo_Decorrido_s",
+            "Alvo_X", "Alvo_Y", 
+            "Estimado_X", "Estimado_Y", 
+            "Erro_X_px", "Erro_Y_px", "Erro_Euclidiano_px",
+            "Yaw_Calibrado", "Pitch_Calibrado", "Roll", "Arquivo_Foto"
+        ])
+        
+    return caminho_subpasta, caminho_csv, ts
 
 
 # ─── FILTRO ADAPTATIVO (ONE EURO FILTER) ─────────────────────────────────
@@ -219,19 +250,28 @@ def mouse_mover():
 threading.Thread(target=mouse_mover, daemon=True).start()
 
 # ─── FUNÇÃO 3: DESENHAR TELAS DE CALIBRAÇÃO E GRADE 3X3 ──────────────────
-def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, rosto_detectado):
+def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, rosto_detectado, em_contagem, qtd_amostras, ja_calibrado):
     tela = np.zeros((MONITOR_HEIGHT, MONITOR_WIDTH, 3), dtype=np.uint8)
-    
+    est_x, est_y = pos_estimada
+
     if estado == ESTADO_CALIBRACAO_INICIAL:
-        # Textos de instrução centralizados
         msg1 = "OLHE PARA O PONTO CENTRAL E PRESSIONE 'C' PARA CALIBRAR"
-        msg2 = "Mantenha a cabeca confortavel. Pressione 'Q' para sair."
+        cv2.putText(tela, msg1, (CENTER_X - 480, CENTER_Y - 70), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
         
-        cv2.putText(tela, msg1, (CENTER_X - 480, CENTER_Y - 60), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
-        cv2.putText(tela, msg2, (CENTER_X - 350, CENTER_Y + 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (180, 180, 180), 1)
+        if ja_calibrado:
+            msg_status = "CALIBRADO! Pressione 'ENTER' para iniciar o teste (ou 'C' para recalibrar)"
+            cor_status = (0, 255, 0)
+            offset_x = 520
+        else:
+            msg_status = "Status: Aguardando calibracao com a tecla 'C'..."
+            cor_status = (0, 255, 255)
+            offset_x = 340
+
+        cv2.putText(tela, msg_status, (CENTER_X - offset_x, CENTER_Y + 65), cv2.FONT_HERSHEY_SIMPLEX, 0.85, cor_status, 2)
+        cv2.putText(tela, "Pressione 'Q' para sair.", (CENTER_X - 140, CENTER_Y + 110), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (180, 180, 180), 1)
         
         if not rosto_detectado:
-            cv2.putText(tela, "AVISO: Nenhum rosto detectado pela camera!", (CENTER_X - 280, CENTER_Y + 120),
+            cv2.putText(tela, "AVISO: Nenhum rosto detectado pela camera!", (CENTER_X - 280, CENTER_Y + 155),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
         
         # Ponto central de referência
@@ -240,26 +280,44 @@ def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, 
 
     elif estado == ESTADO_GRADE_3X3:
         alvo_x, alvo_y = PONTOS_3X3[idx_ponto]
-        tempo_restante = max(0.0, TEMPO_POR_PONTO - tempo_decorrido)
         
-        # Instrução no topo
-        info_txt = f"Ponto {idx_ponto + 1}/9 - Olhe fixamente para o ponto ({tempo_restante:.1f}s)"
-        cv2.putText(tela, info_txt, (CENTER_X - 320, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 2)
-        
-        # Arco de progresso ao redor do ponto alvo
-        progresso_angulo = int((tempo_decorrido / TEMPO_POR_PONTO) * 360)
-        cv2.ellipse(tela, (alvo_x, alvo_y), (28, 28), -90, 0, progresso_angulo, (0, 255, 0), 3)
+        if not em_contagem:
+            # Aguardando o usuário olhar para o ponto e apertar ENTER
+            info_txt = f"Ponto {idx_ponto + 1}/9 - Olhe para o ponto e pressione ENTER para iniciar"
+            cv2.putText(tela, info_txt, (CENTER_X - 420, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+            # Anel amarelo indicando espera
+            cv2.circle(tela, (alvo_x, alvo_y), 28, (0, 255, 255), 2)
+        else:
+            # Contagem ativa e capturando amostras
+            tempo_restante = max(0.0, TEMPO_POR_PONTO - tempo_decorrido)
+            info_txt = (f"Ponto {idx_ponto + 1}/9 - Capturando ({qtd_amostras}/{AMOSTRAS_POR_PONTO}) | "
+                        f"Tempo restante: {tempo_restante:.1f}s")
+            cv2.putText(tela, info_txt, (CENTER_X - 380, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+            
+            # Arco verde de progresso ao redor do ponto alvo
+            progresso_angulo = int(min(1.0, tempo_decorrido / TEMPO_POR_PONTO) * 360)
+            cv2.ellipse(tela, (alvo_x, alvo_y), (28, 28), -90, 0, progresso_angulo, (0, 255, 0), 3)
         
         # Ponto alvo (Vermelho com centro branco)
         cv2.circle(tela, (alvo_x, alvo_y), 12, (0, 0, 255), -1)
         cv2.circle(tela, (alvo_x, alvo_y), 3, (255, 255, 255), -1)
+
+        # Linha sutil ligando o ponto alvo ao ponto estimado (facilita visualizar o erro)
+        if rosto_detectado:
+            cv2.line(tela, (alvo_x, alvo_y), (est_x, est_y), (80, 80, 80), 1)
+
+    # ─── DESENHO DO PONTO ESTIMADO NA TELA (CURSOR CIANO) ────────────────
+    if rosto_detectado:
+        cv2.circle(tela, (est_x, est_y), 8, (255, 255, 0), -1)         # Ponto ciano preenchido
+        cv2.circle(tela, (est_x, est_y), 14, (255, 255, 0), 2)         # Anel externo ciano
+        cv2.putText(tela, f"({est_x}, {est_y})", (est_x + 18, est_y + 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
 
     return tela
 
 
 # ─── PROGRAMA PRINCIPAL ──────────────────────────────────────────────────
 
-# Cria a janela fullscreen de Calibração/Avaliação e a janela da câmera
 NOME_JANELA_CALIB = "Tela de Calibracao e Precisao"
 NOME_JANELA_CAM = "TCC Head Tracker (SolvePnP)"
 
@@ -352,50 +410,72 @@ with FaceLandmarker.create_from_options(options) as landmarker:
 
         # ─── GERENCIAMENTO DOS ESTADOS DE CALIBRAÇÃO E AVALIAÇÃO 3X3 ─────
         if estado_atual == ESTADO_CALIBRACAO_INICIAL:
-            tela_calib = renderizar_tela_avaliacao(estado_atual, 0, 0.0, (screen_x, screen_y), rosto_detectado)
+            tela_calib = renderizar_tela_avaliacao(
+                estado_atual, 0, 0.0, (screen_x, screen_y), rosto_detectado, False, 0, calibracao_realizada
+            )
             cv2.imshow(NOME_JANELA_CALIB, tela_calib)
 
         elif estado_atual == ESTADO_GRADE_3X3:
-            tempo_decorrido = time.time() - tempo_inicio_ponto
-            tela_calib = renderizar_tela_avaliacao(estado_atual, indice_ponto_atual, tempo_decorrido, (screen_x, screen_y), rosto_detectado)
-            cv2.imshow(NOME_JANELA_CALIB, tela_calib)
+            tempo_decorrido = (time.time() - tempo_inicio_ponto) if contagem_ativa else 0.0
 
-            if tempo_decorrido >= TEMPO_POR_PONTO:
+            # Se a contagem foi iniciada com ENTER, coleta as 10 amostras ao longo dos 5s
+            if contagem_ativa:
                 alvo_x, alvo_y = PONTOS_3X3[indice_ponto_atual]
-                erro_x = abs(alvo_x - screen_x)
-                erro_y = abs(alvo_y - screen_y)
-                erro_euclidiano = math.hypot(alvo_x - screen_x, alvo_y - screen_y)
-
                 nome_foto = f"ponto_{indice_ponto_atual + 1}_{timestamp_sessao}.jpg"
-                caminho_foto = os.path.join(PASTA_SAIDA, nome_foto)
-                cv2.imwrite(caminho_foto, frame)
 
-                with open(caminho_csv, mode='a', newline='', encoding='utf-8') as f:
-                    writer = csv.writer(f)
-                    writer.writerow([
-                        indice_ponto_atual + 1,
-                        alvo_x, alvo_y,
-                        screen_x, screen_y,
-                        erro_x, erro_y, f"{erro_euclidiano:.2f}",
-                        f"{yaw_calibrado:.2f}", f"{pitch_calibrado:.2f}", f"{roll:.2f}",
-                        nome_foto
-                    ])
+                # Dispara a gravação de amostra a cada 0.5s (TEMPO_POR_PONTO / 10)
+                while amostras_coletadas < AMOSTRAS_POR_PONTO and tempo_decorrido >= (amostras_coletadas + 1) * INTERVALO_AMOSTRA:
+                    amostras_coletadas += 1
+                    erro_x = abs(alvo_x - screen_x)
+                    erro_y = abs(alvo_y - screen_y)
+                    erro_euclidiano = math.hypot(alvo_x - screen_x, alvo_y - screen_y)
 
-                indice_ponto_atual += 1
-                tempo_inicio_ponto = time.time()
+                    with open(caminho_csv_atual, mode='a', newline='', encoding='utf-8') as f:
+                        writer = csv.writer(f)
+                        writer.writerow([
+                            indice_ponto_atual + 1,
+                            amostras_coletadas,
+                            f"{tempo_decorrido:.2f}",
+                            alvo_x, alvo_y,
+                            screen_x, screen_y,
+                            erro_x, erro_y, f"{erro_euclidiano:.2f}",
+                            f"{yaw_calibrado:.2f}", f"{pitch_calibrado:.2f}", f"{roll:.2f}",
+                            nome_foto
+                        ])
 
-                if indice_ponto_atual >= len(PONTOS_3X3):
-                    print(f"\nAvaliação 3x3 concluída! Dados salvos em: {caminho_csv}")
-                    estado_atual = ESTADO_OPERACAO_NORMAL
-                    mouse_control_enabled = True
-                    cv2.destroyWindow(NOME_JANELA_CALIB)
+                    print(f"[Ponto {indice_ponto_atual + 1}/9 - Amostra {amostras_coletadas}/{AMOSTRAS_POR_PONTO}] "
+                          f"Estimado: ({screen_x}, {screen_y}) | Erro: {erro_euclidiano:.1f}px")
+
+                # Ao completar os 5 segundos e as 10 amostras, salva a foto na pasta do teste atual
+                if tempo_decorrido >= TEMPO_POR_PONTO and amostras_coletadas >= AMOSTRAS_POR_PONTO:
+                    caminho_foto = os.path.join(pasta_teste_atual, nome_foto)
+                    cv2.imwrite(caminho_foto, frame)
+                    print(f"--> Foto salva em: {caminho_foto}\n")
+
+                    indice_ponto_atual += 1
+                    contagem_ativa = False
+                    amostras_coletadas = 0
+
+                    if indice_ponto_atual >= len(PONTOS_3X3):
+                        print(f"\nAvaliação 3x3 concluída! Dados e fotos salvos na pasta: {pasta_teste_atual}")
+                        print("Dica: Pressione 'T' caso queira realizar um novo teste em outra pasta.")
+                        estado_atual = ESTADO_OPERACAO_NORMAL
+                        mouse_control_enabled = True
+                        cv2.destroyWindow(NOME_JANELA_CALIB)
+
+            # Renderiza a tela caso ainda esteja no modo de avaliação
+            if estado_atual == ESTADO_GRADE_3X3:
+                tela_calib = renderizar_tela_avaliacao(
+                    estado_atual, indice_ponto_atual, tempo_decorrido,
+                    (screen_x, screen_y), rosto_detectado, contagem_ativa, amostras_coletadas, calibracao_realizada
+                )
+                cv2.imshow(NOME_JANELA_CALIB, tela_calib)
 
         # ─── MOVIMENTAÇÃO DINÂMICA DA JANELA DA CÂMERA ────────────────────
         if estado_atual == ESTADO_GRADE_3X3 and indice_ponto_atual < len(PONTOS_3X3):
             alvo_x, _ = PONTOS_3X3[indice_ponto_atual]
             novo_lado = "DIREITA" if alvo_x < MONITOR_WIDTH // 2 else "ESQUERDA"
             
-            # Move APENAS quando o lado mudar
             if novo_lado != lado_janela_atual:
                 if novo_lado == "DIREITA":
                     cv2.moveWindow(NOME_JANELA_CAM, MONITOR_WIDTH - 500, 50)
@@ -417,16 +497,41 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                 offset_pitch = pitch
                 filter_x.reset()
                 filter_y.reset()
-                print("Calibrado para o centro!")
-
-                if estado_atual == ESTADO_CALIBRACAO_INICIAL:
-                    indice_ponto_atual = 0
-                    tempo_inicio_ponto = time.time()
-                    estado_atual = ESTADO_GRADE_3X3
-                    lado_janela_atual = None
-                    print("Iniciando avaliação de precisão 3x3...")
+                calibracao_realizada = True
+                print("Calibrado para o centro! Pressione ENTER quando quiser iniciar o teste 3x3.")
             else:
                 print("Nenhum rosto detectado para calibrar.")
+        elif key in KEYS_ENTER:
+            # 1. Se estiver na tela inicial, o ENTER cria a pasta do teste e avança para a grade 3x3
+            if estado_atual == ESTADO_CALIBRACAO_INICIAL:
+                if calibracao_realizada:
+                    pasta_teste_atual, caminho_csv_atual, timestamp_sessao = criar_pasta_teste(PASTA_SAIDA)
+                    indice_ponto_atual = 0
+                    contagem_ativa = False
+                    amostras_coletadas = 0
+                    estado_atual = ESTADO_GRADE_3X3
+                    lado_janela_atual = None
+                    print(f"\n[NOVO TESTE] Pasta criada: {pasta_teste_atual}")
+                    print("Grade 3x3 aberta. Olhe para o Ponto 1 e pressione ENTER para iniciar a captura.")
+                else:
+                    print("Aviso: Pressione 'C' para calibrar o centro antes de iniciar o teste com ENTER!")
+            # 2. Se já estiver na grade 3x3, o ENTER inicia a contagem de 5s do ponto atual
+            elif estado_atual == ESTADO_GRADE_3X3 and not contagem_ativa:
+                if rosto_detectado:
+                    contagem_ativa = True
+                    amostras_coletadas = 0
+                    tempo_inicio_ponto = time.time()
+                    print(f"\nIniciando captura do Ponto {indice_ponto_atual + 1}/9...")
+                else:
+                    print("Aviso: Rosto não detectado! Posicione-se antes de pressionar ENTER.")
+        elif key == KEY_NOVO_TESTE:
+            # Permite abrir uma nova bateria de avaliação sem precisar fechar o programa
+            if estado_atual == ESTADO_OPERACAO_NORMAL:
+                mouse_control_enabled = False
+                estado_atual = ESTADO_CALIBRACAO_INICIAL
+                cv2.namedWindow(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN)
+                cv2.setWindowProperty(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+                print("\nRetornando para a tela de calibração para iniciar um novo teste...")
         elif key == KEY_TOGGLE_MOUSE:
             mouse_control_enabled = not mouse_control_enabled
 
