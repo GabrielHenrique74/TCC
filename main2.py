@@ -21,17 +21,17 @@ CAMERA_URL = 0  # Usa 0 para webcam nativa
 #CAMERA_URL = "http://192.168.1.12:4747/video"
 
 # 2. Sensibilidade do Movimento (Quanto menor o valor, mais rápido o mouse)
-SENSIBILIDADE_YAW = 27.0   # Horizontal (Direita-Esquerda)
-SENSIBILIDADE_PITCH = 22.0 # Vertical (Cima-Baixo)
+SENSIBILIDADE_YAW = 19.0   # Horizontal (Direita-Esquerda)
+SENSIBILIDADE_PITCH = 19.0 # Vertical (Cima-Baixo)
 
 # 3. Estabilidade do Mouse
-ZONA_MORTA_MOUSE = 12.0     # Distância mínima (em pixels) para o mouse se mover (evita tremor)
+ZONA_MORTA_MOUSE = 10.0     # Distância mínima (em pixels) para o mouse se mover (evita tremor)
 TAXA_ATUALIZACAO_MOUSE = 0.005 # Delay do thread do mouse em segundos (0.005s = 200Hz)
 
 # 4. Filtro Adaptativo (One Euro Filter)
-FILTER_MIN_CUTOFF = 0.001  # Controla o tremor quando o mouse está "parado" (menor = mais estável)
+FILTER_MIN_CUTOFF = 0.3    # Aumentado para eliminar o atraso/repulsão ao parar (menor = mais estável, maior = mais ágil)
 FILTER_BETA = 0.02         # Controla o atraso quando a cabeça se move rápido (maior = mais rápido)
-FILTER_FREQ = 0.033        # Frequência esperada da webcam (1/30 FPS)
+FILTER_FREQ = 0.033        # Frequência inicial estimada da webcam (será ajustada dinamicamente pelo dt)
 
 # 5. Keybinds (Teclas de Atalho do OpenCV - Letras minúsculas)
 KEY_SAIR = ord('q')        # Encerra o programa
@@ -191,7 +191,7 @@ def calcular_ear(face_landmarks, w, h, eye_indices):
 # ─── FUNÇÃO 1: CALCULAR ÂNGULOS COM SOLVEPNP ─────────────────────────────
 def calcular_angulos_solvepnp(face_landmarks, w, h):
     face_2d = np.array([
-        [face_landmarks[1].x * w, face_landmarks[1].y * h],     # Ponta do Nariz
+        [face_landmarks[1].x * w, face_landmarks[1].y * h],    # Ponta do Nariz
         [face_landmarks[152].x * w, face_landmarks[152].y * h], # Queixo
         [face_landmarks[33].x * w, face_landmarks[33].y * h],   # Canto Externo Olho Esq
         [face_landmarks[263].x * w, face_landmarks[263].y * h], # Canto Externo Olho Dir
@@ -200,11 +200,11 @@ def calcular_angulos_solvepnp(face_landmarks, w, h):
     ], dtype=np.float64)
 
     face_3d = np.array([
-        [0.0, 0.0, 0.0],             # Ponta do Nariz
-        [0.0, 330.0, -65.0],         # Queixo (Baixo)
+        [0.0, 0.0, 0.0],            # Ponta do Nariz
+        [0.0, 330.0, -65.0],        # Queixo (Baixo)
         [-225.0, -170.0, -135.0],    # Canto Olho Esq (Cima, Esquerda)
         [225.0, -170.0, -135.0],     # Canto Olho Dir (Cima, Direita)
-        [-150.0, 150.0, -125.0],     # Canto Boca Esq
+        [-150.0, 150.0, -125.0],    # Canto Boca Esq
         [150.0, 150.0, -125.0]      # Canto Boca Dir
     ], dtype=np.float64)
 
@@ -244,7 +244,7 @@ def mouse_mover():
                     pyautogui.moveTo(alvo_x, alvo_y)
                 except Exception:
                     pass
-                    
+                
         time.sleep(TAXA_ATUALIZACAO_MOUSE)
 
 threading.Thread(target=mouse_mover, daemon=True).start()
@@ -308,8 +308,8 @@ def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, 
 
     # ─── DESENHO DO PONTO ESTIMADO NA TELA (CURSOR CIANO) ────────────────
     if rosto_detectado:
-        cv2.circle(tela, (est_x, est_y), 8, (255, 255, 0), -1)         # Ponto ciano preenchido
-        cv2.circle(tela, (est_x, est_y), 14, (255, 255, 0), 2)         # Anel externo ciano
+        cv2.circle(tela, (est_x, est_y), 8, (255, 255, 0), -1)        # Ponto ciano preenchido
+        cv2.circle(tela, (est_x, est_y), 14, (255, 255, 0), 2)        # Anel externo ciano
         cv2.putText(tela, f"({est_x}, {est_y})", (est_x + 18, est_y + 5),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
 
@@ -343,8 +343,23 @@ pitch = yaw = roll = 0.0
 yaw_calibrado = pitch_calibrado = 0.0
 screen_x, screen_y = CENTER_X, CENTER_Y
 
+# Variável para rastrear o tempo do frame anterior (para delta tempo dinâmico)
+tempo_anterior = time.time()
+
 with FaceLandmarker.create_from_options(options) as landmarker:
     while cap.isOpened():
+        # Cálculo dinâmico do dt (Delta Tempo) para o One Euro Filter
+        tempo_atual = time.time()
+        dt = tempo_atual - tempo_anterior
+        tempo_anterior = tempo_atual
+        
+        if dt <= 0 or dt > 0.1:
+            dt = 0.033
+
+        # Atualiza a frequência (te) do filtro dinamicamente
+        filter_x.te = dt
+        filter_y.te = dt
+
         ret, frame = cap.read()
         if not ret:
             print("Aviso: Falha na captura do frame da câmera.")
