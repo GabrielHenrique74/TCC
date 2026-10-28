@@ -19,8 +19,8 @@ from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTa
 # =========================================================================
 
 # 1. Configurações da Câmera
-# CAMERA_URL = 0  # Usa 0 para webcam nativa
-CAMERA_URL = "http://192.168.1.12:4747/video"
+CAMERA_URL = 0  # Usa 0 para webcam nativa
+#CAMERA_URL = "http://192.168.1.12:4747/video"
 
 # 2. Modo de Rastreamento e Sensibilidade (Quanto menor a sensibilidade, mais rápido o mouse)
 # Opções de modo: "HIBRIDO" (Cabeça + Íris), "OLHOS" (Apenas Íris), "CABECA" (Apenas SolvePnP)
@@ -508,11 +508,11 @@ def calcular_angulos_solvepnp(face_landmarks, w, h):
     ], dtype=np.float64)
 
     face_3d = np.array([
-        [0.0, 0.0, 0.0],             # Ponta do Nariz
-        [0.0, 330.0, -65.0],         # Queixo (Baixo)
+        [0.0, 0.0, 0.0],            # Ponta do Nariz
+        [0.0, 330.0, -65.0],        # Queixo (Baixo)
         [-225.0, -170.0, -135.0],    # Canto Olho Esq (Cima, Esquerda)
         [225.0, -170.0, -135.0],     # Canto Olho Dir (Cima, Direita)
-        [-150.0, 150.0, -125.0],     # Canto Boca Esq
+        [-150.0, 150.0, -125.0],    # Canto Boca Esq
         [150.0, 150.0, -125.0]      # Canto Boca Dir
     ], dtype=np.float64)
 
@@ -757,6 +757,18 @@ ultimo_timestamp_ms = 0
 
 with FaceLandmarker.create_from_options(options) as landmarker:
     while cap.isOpened():
+        # Cálculo dinâmico do dt (Delta Tempo) para o One Euro Filter
+        tempo_atual = time.time()
+        dt = tempo_atual - tempo_anterior
+        tempo_anterior = tempo_atual
+        
+        if dt <= 0 or dt > 0.1:
+            dt = 0.033
+
+        # Atualiza a frequência (te) do filtro dinamicamente
+        filter_x.te = dt
+        filter_y.te = dt
+
         ret, frame = cap.read()
         if not ret:
             print("Aviso: Falha na captura do frame da câmera.")
