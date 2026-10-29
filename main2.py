@@ -754,6 +754,7 @@ yaw_calibrado = pitch_calibrado = 0.0
 ear_esquerdo = 0.30
 screen_x, screen_y = CENTER_X, CENTER_Y
 ultimo_timestamp_ms = 0
+tempo_anterior = time.time()
 
 with FaceLandmarker.create_from_options(options) as landmarker:
     while cap.isOpened():
