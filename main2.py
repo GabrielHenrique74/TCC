@@ -20,7 +20,7 @@ from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTa
 
 # 1. Configurações da Câmera
 # CAMERA_URL = 0  # Usa 0 para webcam nativa
-CAMERA_URL = "http://192.168.1.12:4747/video"
+CAMERA_URL = "http://192.168.1.8:4747/video"
 
 # 2. Modo de Rastreamento e Sensibilidade Global (Quanto menor a sensibilidade, mais rápido o mouse)
 # Opções de modo: "HIBRIDO" (Cabeça + Íris), "OLHOS" (Apenas Íris), "CABECA" (Apenas SolvePnP)
@@ -29,15 +29,26 @@ MODO_RASTREAMENTO = "HIBRIDO"
 SENSIBILIDADE_YAW = 18.0    # Graus necessários para ir do centro às bordas laterais
 SENSIBILIDADE_PITCH = 14.0  # Graus necessários para ir do centro ao topo/base
 
-# 2.1 Ganho Angular e Estabilização da Íris (Escala Anatômica Corrigida)
-# Com a escala anatômica corrigida, Ganho ~40 a 50 já leva o olhar até as bordas extremas da tela!
-GANHO_IRIS_YAW = 42.0       # Peso horizontal dos olhos
-GANHO_IRIS_PITCH = 42.0     # Peso vertical dos olhos
+# 2.0 Equilíbrio da Fusão Híbrida (Quanto cada fonte influencia no modo HIBRIDO)
+# Ex: 0.70 Cabeça + 0.35 Olhos = Cabeça faz o movimento principal e os olhos fazem o ajuste fino/alcance
+PESO_HIBRIDO_CABECA = 0.70  # Multiplicador de influência da cabeça no modo HIBRIDO (0.0 a 2.0)
+PESO_HIBRIDO_OLHOS = 0.35   # Multiplicador de influência dos olhos no modo HIBRIDO (0.0 a 2.0)
+TRAVAR_MIX_100 = False      # Se True, ao mover um slider no painel o outro ajusta para somar 1.0 (100%)
+
+# 2.1 Ganho Angular e Estabilização da Íris (Escala Anatômica Real)
+GANHO_IRIS_YAW = 42.0       # Escala base horizontal dos olhos (graus equivalentes)
+GANHO_IRIS_PITCH = 42.0     # Escala base vertical dos olhos (graus equivalentes)
 PESO_PALPEBRA_Y = 0.35      # Auxílio vertical das pálpebras (0.0 = só íris, 1.0 = só pálpebras)
-IRIS_MIN_CUTOFF = 0.080     # Estabilidade dos olhos parado (em Hz - valores entre 0.03 e 0.20 evitam lag)
-IRIS_BETA = 0.090           # Velocidade de resposta nas sacadas oculares (maior = resposta instantânea)
+IRIS_MIN_CUTOFF = 0.080     # Estabilidade dos olhos parado (em Hz)
+IRIS_BETA = 0.090           # Velocidade de resposta nas sacadas oculares
 INVERTER_IRIS_X = False     # Inverte o eixo horizontal dos olhos
 INVERTER_IRIS_Y = False     # Inverte o eixo vertical dos olhos
+
+# 2.2 Correção de Não-Linearidade das Bordas (Esfericidade, Assimetria e Paralaxe)
+EXPOENTE_CURVA_OLHO = 1.30   # 1.0 = Linear | >1.0 (ex: 1.30 a 1.50) expande o alcance nas bordas mantendo o centro preciso
+GANHO_EXTRA_BAIXO = 1.45     # Compensa a pálpebra superior cobrindo a íris quando olhamos para baixo
+GANHO_EXTRA_CIMA = 1.05      # Ajuste fino para o topo da tela
+COMPENSACAO_PARALAXE = 0.003 # Desconta o deslocamento aparente da córnea quando a cabeça gira
 
 # 3. Estabilidade do Mouse
 ZONA_MORTA_MOUSE = 3.0          # Distância mínima (em pixels) para o mouse se mover (evita tremor)
@@ -148,6 +159,7 @@ def criar_pasta_teste(pasta_base, modo_atual):
         writer = csv.writer(f)
         writer.writerow([
             "Ponto_ID", "Amostra_ID", "Tempo_Decorrido_s", "Modo_Rastreamento",
+            "Peso_Cabeca", "Peso_Olhos",
             "Alvo_X", "Alvo_Y",
             "Estimado_X", "Estimado_Y",
             "Erro_X_px", "Erro_Y_px", "Erro_Euclidiano_px",
@@ -194,7 +206,7 @@ class OneEuroFilter:
         return x_filtered
 
 
-# Filtros separados em paralelo (evita o atraso de dupla filtragem em cascata!)
+# Filtros separados em paralelo (evita o atraso de dupla filtragem em cascata)
 filter_head_x = OneEuroFilter(te=FILTER_FREQ, mincutoff=FILTER_MIN_CUTOFF, beta=FILTER_BETA)
 filter_head_y = OneEuroFilter(te=FILTER_FREQ, mincutoff=FILTER_MIN_CUTOFF, beta=FILTER_BETA)
 
@@ -205,19 +217,20 @@ filter_iris_y = OneEuroFilter(te=FILTER_FREQ, mincutoff=IRIS_MIN_CUTOFF, beta=IR
 
 # ─── PAINEL DE CONFIGURAÇÕES EM TEMPO REAL (ESTILO MENU DE JOGO) ─────────
 class PainelConfiguracoesDebug:
-    """Janela estilo menu de jogos com Sliders + Caixas Numéricas e repasse global de Hotkeys."""
+    """Janela estilo menu de jogos com Sliders + Caixas Numéricas e controle de Mixagem Híbrida."""
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("Configurações e Debug em Tempo Real (TCC)")
-        self.root.geometry("560x760+30+400")
+        self.root.geometry("585x900+25+120")
         self.root.configure(bg="#18181B")
         self.root.attributes("-topmost", True)
         self.visivel = True
         self.fila_teclas = []
+        self._atualizando_mix = False
 
         self.root.protocol("WM_DELETE_WINDOW", self.alternar_visibilidade)
 
-        # Captura global de teclas quando a janela do Tkinter estiver em foco!
+        # Captura global de teclas quando a janela do Tkinter estiver em foco
         self.root.bind_all("<KeyPress>", self._ao_pressionar_tecla_tk)
         self.root.bind_all("<Button-1>", self._verificar_foco_clique)
 
@@ -231,11 +244,17 @@ class PainelConfiguracoesDebug:
 
         self.sliders = {}
         self.defaults = {
+            "PESO_HIBRIDO_CABECA": PESO_HIBRIDO_CABECA,
+            "PESO_HIBRIDO_OLHOS": PESO_HIBRIDO_OLHOS,
             "SENSIBILIDADE_YAW": SENSIBILIDADE_YAW,
             "SENSIBILIDADE_PITCH": SENSIBILIDADE_PITCH,
             "GANHO_IRIS_YAW": GANHO_IRIS_YAW,
             "GANHO_IRIS_PITCH": GANHO_IRIS_PITCH,
             "PESO_PALPEBRA_Y": PESO_PALPEBRA_Y,
+            "EXPOENTE_CURVA_OLHO": EXPOENTE_CURVA_OLHO,
+            "GANHO_EXTRA_BAIXO": GANHO_EXTRA_BAIXO,
+            "GANHO_EXTRA_CIMA": GANHO_EXTRA_CIMA,
+            "COMPENSACAO_PARALAXE": COMPENSACAO_PARALAXE,
             "IRIS_MIN_CUTOFF": IRIS_MIN_CUTOFF,
             "IRIS_BETA": IRIS_BETA,
             "ZONA_MORTA_MOUSE": ZONA_MORTA_MOUSE,
@@ -247,19 +266,19 @@ class PainelConfiguracoesDebug:
         }
 
         # 1. Painel de Telemetria ao Vivo (Topo)
-        frame_tele = tk.Frame(self.root, bg="#27272A", bd=1, relief="solid", padx=10, pady=6)
-        frame_tele.pack(fill="x", padx=12, pady=(8, 4))
+        frame_tele = tk.Frame(self.root, bg="#27272A", bd=1, relief="solid", padx=10, pady=5)
+        frame_tele.pack(fill="x", padx=12, pady=(6, 3))
 
-        self.lbl_tele_head = ttk.Label(frame_tele, text="Cabeça (Y/P):   0.0° /  0.0°", style="Telemetria.TLabel")
+        self.lbl_tele_head = ttk.Label(frame_tele, text="Cabeça (Y/P):   0.0° /  0.0°  (Efetivo:  0.0° /  0.0°)", style="Telemetria.TLabel")
         self.lbl_tele_head.pack(anchor="w")
-        self.lbl_tele_eye = ttk.Label(frame_tele, text="Olhos  (Y/P):   0.0° /  0.0°  (Norm: 0.00, 0.00)", style="Telemetria.TLabel")
+        self.lbl_tele_eye = ttk.Label(frame_tele, text="Olhos  (Y/P):   0.0° /  0.0°  (Efetivo:  0.0° /  0.0°)", style="Telemetria.TLabel")
         self.lbl_tele_eye.pack(anchor="w")
         self.lbl_tele_total = ttk.Label(frame_tele, text="Final  (Y/P):   0.0° /  0.0°  | EAR: 0.00", style="Telemetria.TLabel")
         self.lbl_tele_total.pack(anchor="w")
 
         # 2. Seletor de Modo e Checkboxes
         frame_top_ctrl = ttk.Frame(self.root)
-        frame_top_ctrl.pack(fill="x", padx=12, pady=3)
+        frame_top_ctrl.pack(fill="x", padx=12, pady=2)
 
         ttk.Label(frame_top_ctrl, text="Modo Ativo (G):", style="Header.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.var_modo = tk.StringVar(value=MODO_RASTREAMENTO)
@@ -279,35 +298,56 @@ class PainelConfiguracoesDebug:
         self.var_inv_x = tk.BooleanVar(value=INVERTER_IRIS_X)
         self.var_inv_y = tk.BooleanVar(value=INVERTER_IRIS_Y)
         self.var_mouse = tk.BooleanVar(value=mouse_control_enabled)
+        self.var_travar_mix = tk.BooleanVar(value=TRAVAR_MIX_100)
 
         tk.Checkbutton(
             frame_checks, text="Inverter Olho X", variable=self.var_inv_x,
             bg="#18181B", fg="#E4E4E7", selectcolor="#27272A", activebackground="#18181B"
-        ).pack(side="left", padx=(0, 10))
+        ).pack(side="left", padx=(0, 6))
 
         tk.Checkbutton(
             frame_checks, text="Inverter Olho Y", variable=self.var_inv_y,
             bg="#18181B", fg="#E4E4E7", selectcolor="#27272A", activebackground="#18181B"
-        ).pack(side="left", padx=(0, 10))
+        ).pack(side="left", padx=(0, 6))
 
         tk.Checkbutton(
-            frame_checks, text="Controle do Mouse Ativo (M)", variable=self.var_mouse,
+            frame_checks, text="Travar Soma 100%", variable=self.var_travar_mix,
+            bg="#18181B", fg="#FBBF24", selectcolor="#27272A", activebackground="#18181B",
+            command=self._ao_ativar_trava_mix
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Checkbutton(
+            frame_checks, text="Mouse Ativo (M)", variable=self.var_mouse,
             bg="#18181B", fg="#4ADE80", selectcolor="#27272A", activebackground="#18181B",
             command=self._ao_alternar_mouse_gui
         ).pack(side="left")
 
         # 3. Container de Sliders + Inputs Numéricos
         frame_sliders = ttk.Frame(self.root)
-        frame_sliders.pack(fill="both", expand=True, padx=12, pady=2)
+        frame_sliders.pack(fill="both", expand=True, padx=12, pady=1)
 
-        self._adicionar_secao(frame_sliders, "ALCANCE DA TELA (MENOR = MAIS RÁPIDO)")
+        self._adicionar_secao(frame_sliders, "EQUILÍBRIO DO MODO HÍBRIDO (INFLUÊNCIA CABEÇA vs. OLHOS)")
+        self._criar_slider_jogo(
+            frame_sliders, "PESO_HIBRIDO_CABECA", "Influência da Cabeça (0.0 a 2.0)",
+            0.00, 1.50, 0.05, "{:.2f}", callback_extra=self._ao_ajustar_peso_cabeca
+        )
+        self._criar_slider_jogo(
+            frame_sliders, "PESO_HIBRIDO_OLHOS", "Influência dos Olhos (0.0 a 2.0)",
+            0.00, 1.50, 0.05, "{:.2f}", callback_extra=self._ao_ajustar_peso_olhos
+        )
+
+        self._adicionar_secao(frame_sliders, "ALCANCE GLOBAL DA TELA (MENOR = MAIS RÁPIDO)")
         self._criar_slider_jogo(frame_sliders, "SENSIBILIDADE_YAW", "Ângulo Máx Horizontal (Yaw)", 5.0, 40.0, 0.5, "{:.1f}")
         self._criar_slider_jogo(frame_sliders, "SENSIBILIDADE_PITCH", "Ângulo Máx Vertical (Pitch)", 5.0, 35.0, 0.5, "{:.1f}")
 
-        self._adicionar_secao(frame_sliders, "RASTREAMENTO OCULAR (ÍRIS + FILTRO RÁPIDO)")
-        self._criar_slider_jogo(frame_sliders, "GANHO_IRIS_YAW", "Ganho Olhos Horizontal (Yaw)", 0.0, 120.0, 1.0, "{:.1f}")
-        self._criar_slider_jogo(frame_sliders, "GANHO_IRIS_PITCH", "Ganho Olhos Vertical (Pitch)", 0.0, 120.0, 1.0, "{:.1f}")
+        self._adicionar_secao(frame_sliders, "CALIBRAÇÃO INTERNA DOS OLHOS E CORREÇÃO DE BORDAS")
+        self._criar_slider_jogo(frame_sliders, "GANHO_IRIS_YAW", "Escala Base Olhos Horizontal", 0.0, 120.0, 1.0, "{:.1f}")
+        self._criar_slider_jogo(frame_sliders, "GANHO_IRIS_PITCH", "Escala Base Olhos Vertical", 0.0, 120.0, 1.0, "{:.1f}")
         self._criar_slider_jogo(frame_sliders, "PESO_PALPEBRA_Y", "Auxílio Vertical da Pálpebra", 0.0, 0.85, 0.05, "{:.2f}")
+        self._criar_slider_jogo(frame_sliders, "EXPOENTE_CURVA_OLHO", "Curva Bordas (1.0=Lin, >1=Exp)", 0.80, 2.20, 0.05, "{:.2f}")
+        self._criar_slider_jogo(frame_sliders, "GANHO_EXTRA_BAIXO", "Multiplicador Olhar p/ Baixo", 0.70, 2.60, 0.05, "{:.2f}")
+        self._criar_slider_jogo(frame_sliders, "GANHO_EXTRA_CIMA", "Multiplicador Olhar p/ Cima", 0.70, 2.00, 0.05, "{:.2f}")
+        self._criar_slider_jogo(frame_sliders, "COMPENSACAO_PARALAXE", "Compensação Paralaxe Cabeça", 0.000, 0.015, 0.001, "{:.3f}")
         self._criar_slider_jogo(frame_sliders, "IRIS_MIN_CUTOFF", "Estabilidade Olhos (MinCutoff)", 0.005, 0.800, 0.005, "{:.3f}")
         self._criar_slider_jogo(frame_sliders, "IRIS_BETA", "Velocidade Sacada Olhos (Beta)", 0.005, 0.500, 0.005, "{:.3f}")
 
@@ -321,39 +361,71 @@ class PainelConfiguracoesDebug:
         self._criar_slider_jogo(frame_sliders, "EAR_FREEZE_MARGIN", "Margem Congelar Mira no Clique", 0.00, 0.12, 0.005, "{:.3f}")
         self._criar_slider_jogo(frame_sliders, "CONSEC_FRAMES", "Frames Seguidos p/ Clicar", 1, 12, 1, "{:.0f}", is_int=True)
 
-        # 4. Botões de Ação Rápida no Rodapé (Funcionam por clique ou atalho)
+        # 4. Botões de Ação Rápida no Rodapé
         frame_botoes = tk.Frame(self.root, bg="#18181B")
         frame_botoes.pack(fill="x", padx=12, pady=(4, 8))
 
         btn_calibrar = tk.Button(
             frame_botoes, text="Calibrar Centro (C)", bg="#0284C7", fg="white",
-            font=("Segoe UI", 9, "bold"), relief="flat", padx=8, pady=5,
+            font=("Segoe UI", 9, "bold"), relief="flat", padx=8, pady=4,
             command=lambda: self.fila_teclas.append(KEY_CALIBRAR)
         )
         btn_calibrar.pack(side="left", expand=True, fill="x", padx=(0, 4))
 
         btn_enter = tk.Button(
             frame_botoes, text="Iniciar / Capturar Ponto (ENTER)", bg="#16A34A", fg="white",
-            font=("Segoe UI", 9, "bold"), relief="flat", padx=8, pady=5,
+            font=("Segoe UI", 9, "bold"), relief="flat", padx=8, pady=4,
             command=lambda: self.fila_teclas.append(13)
         )
         btn_enter.pack(side="left", expand=True, fill="x", padx=4)
 
         btn_reset = tk.Button(
             frame_botoes, text="Restaurar Padrões", bg="#3F3F46", fg="white",
-            font=("Segoe UI", 9), relief="flat", padx=8, pady=5,
+            font=("Segoe UI", 9), relief="flat", padx=8, pady=4,
             command=self.restaurar_padroes
         )
         btn_reset.pack(side="left", expand=True, fill="x", padx=(4, 0))
 
+    def _definir_valor_slider(self, chave, novo_valor):
+        var_scale, var_entry, fmt, is_int, scale, _, _ = self.sliders[chave]
+        if is_int:
+            novo_valor = int(round(novo_valor))
+        var_scale.set(novo_valor)
+        var_entry.set(fmt.format(novo_valor))
+
+    def _ao_ativar_trava_mix(self):
+        if self.var_travar_mix.get():
+            p_cab = float(self.sliders["PESO_HIBRIDO_CABECA"][0].get())
+            p_cab_clamp = max(0.0, min(1.0, p_cab))
+            self._definir_valor_slider("PESO_HIBRIDO_CABECA", p_cab_clamp)
+            self._definir_valor_slider("PESO_HIBRIDO_OLHOS", round(1.0 - p_cab_clamp, 2))
+        self.root.focus_set()
+
+    def _ao_ajustar_peso_cabeca(self, v):
+        if self.var_travar_mix.get() and not self._atualizando_mix:
+            self._atualizando_mix = True
+            v_clamp = max(0.0, min(1.0, v))
+            if v != v_clamp:
+                self._definir_valor_slider("PESO_HIBRIDO_CABECA", v_clamp)
+            complemento = round(1.0 - v_clamp, 2)
+            self._definir_valor_slider("PESO_HIBRIDO_OLHOS", complemento)
+            self._atualizando_mix = False
+
+    def _ao_ajustar_peso_olhos(self, v):
+        if self.var_travar_mix.get() and not self._atualizando_mix:
+            self._atualizando_mix = True
+            v_clamp = max(0.0, min(1.0, v))
+            if v != v_clamp:
+                self._definir_valor_slider("PESO_HIBRIDO_OLHOS", v_clamp)
+            complemento = round(1.0 - v_clamp, 2)
+            self._definir_valor_slider("PESO_HIBRIDO_CABECA", complemento)
+            self._atualizando_mix = False
+
     def _verificar_foco_clique(self, event):
-        """Se o usuário clicar fora de uma caixa de texto (ex: num slider ou fundo), devolve o foco para os atalhos."""
         if not isinstance(event.widget, tk.Entry):
             self.root.focus_set()
 
     def _ao_pressionar_tecla_tk(self, event):
-        """Repassa qualquer tecla de atalho pressionada na janela Tkinter para o loop principal."""
-        # Se estiver digitando números dentro de uma caixa Entry, só intercepta Escape
         if isinstance(event.widget, tk.Entry):
             if event.keysym == "Escape":
                 self.root.focus_set()
@@ -373,9 +445,9 @@ class PainelConfiguracoesDebug:
 
     def _adicionar_secao(self, parent, titulo):
         lbl = ttk.Label(parent, text=titulo, style="Header.TLabel")
-        lbl.pack(anchor="w", pady=(6, 1))
+        lbl.pack(anchor="w", pady=(4, 1))
 
-    def _criar_slider_jogo(self, parent, chave, rotulo, val_min, val_max, passo, fmt, is_int=False):
+    def _criar_slider_jogo(self, parent, chave, rotulo, val_min, val_max, passo, fmt, is_int=False, callback_extra=None):
         row = tk.Frame(parent, bg="#18181B")
         row.pack(fill="x", pady=1)
 
@@ -401,6 +473,8 @@ class PainelConfiguracoesDebug:
                 v = round(round(v / passo) * passo, 6)
             var_scale.set(v)
             var_entry.set(fmt.format(v))
+            if callback_extra:
+                callback_extra(v)
 
         scale = ttk.Scale(row, from_=val_min, to=val_max, orient="horizontal", variable=var_scale, command=ao_mover_slider)
         scale.pack(side="left", fill="x", expand=True, padx=4)
@@ -417,9 +491,10 @@ class PainelConfiguracoesDebug:
                     scale.configure(to=v)
                 var_scale.set(v)
                 var_entry.set(fmt.format(v))
+                if callback_extra:
+                    callback_extra(v)
             except ValueError:
                 var_entry.set(fmt.format(var_scale.get()))
-            # Devolve o foco para a janela após apertar Enter na caixa numérica
             if event is not None and getattr(event, "keysym", "") in ("Return", "KP_Enter"):
                 self.root.focus_set()
 
@@ -444,6 +519,7 @@ class PainelConfiguracoesDebug:
         self.root.focus_set()
 
     def restaurar_padroes(self):
+        self.var_travar_mix.set(False)
         for chave, (var_scale, var_entry, fmt, is_int, scale, vmin, vmax) in self.sliders.items():
             val_padrao = self.defaults[chave]
             scale.configure(from_=vmin, to=vmax)
@@ -465,9 +541,11 @@ class PainelConfiguracoesDebug:
             self.root.deiconify()
             self.visivel = True
 
-    def sincronizar_e_atualizar(self, head_y, head_p, eye_y, eye_p, norm_ix, norm_iy, total_y, total_p, ear_val):
+    def sincronizar_e_atualizar(self, head_y, head_p, eye_y, eye_p, head_ef_y, head_ef_p, eye_ef_y, eye_ef_p, total_y, total_p, ear_val):
+        global PESO_HIBRIDO_CABECA, PESO_HIBRIDO_OLHOS, TRAVAR_MIX_100
         global SENSIBILIDADE_YAW, SENSIBILIDADE_PITCH
         global GANHO_IRIS_YAW, GANHO_IRIS_PITCH, PESO_PALPEBRA_Y
+        global EXPOENTE_CURVA_OLHO, GANHO_EXTRA_BAIXO, GANHO_EXTRA_CIMA, COMPENSACAO_PARALAXE
         global IRIS_MIN_CUTOFF, IRIS_BETA
         global INVERTER_IRIS_X, INVERTER_IRIS_Y, ZONA_MORTA_MOUSE
         global FILTER_MIN_CUTOFF, FILTER_BETA
@@ -479,14 +557,21 @@ class PainelConfiguracoesDebug:
         if self.var_mouse.get() != mouse_control_enabled:
             self.var_mouse.set(mouse_control_enabled)
 
+        PESO_HIBRIDO_CABECA = float(self.sliders["PESO_HIBRIDO_CABECA"][0].get())
+        PESO_HIBRIDO_OLHOS = float(self.sliders["PESO_HIBRIDO_OLHOS"][0].get())
+        TRAVAR_MIX_100 = bool(self.var_travar_mix.get())
+
         SENSIBILIDADE_YAW = float(self.sliders["SENSIBILIDADE_YAW"][0].get())
         SENSIBILIDADE_PITCH = float(self.sliders["SENSIBILIDADE_PITCH"][0].get())
         GANHO_IRIS_YAW = float(self.sliders["GANHO_IRIS_YAW"][0].get())
         GANHO_IRIS_PITCH = float(self.sliders["GANHO_IRIS_PITCH"][0].get())
         PESO_PALPEBRA_Y = float(self.sliders["PESO_PALPEBRA_Y"][0].get())
+        EXPOENTE_CURVA_OLHO = float(self.sliders["EXPOENTE_CURVA_OLHO"][0].get())
+        GANHO_EXTRA_BAIXO = float(self.sliders["GANHO_EXTRA_BAIXO"][0].get())
+        GANHO_EXTRA_CIMA = float(self.sliders["GANHO_EXTRA_CIMA"][0].get())
+        COMPENSACAO_PARALAXE = float(self.sliders["COMPENSACAO_PARALAXE"][0].get())
         ZONA_MORTA_MOUSE = float(self.sliders["ZONA_MORTA_MOUSE"][0].get())
 
-        # Atualiza filtro dos olhos
         IRIS_MIN_CUTOFF = float(self.sliders["IRIS_MIN_CUTOFF"][0].get())
         IRIS_BETA = float(self.sliders["IRIS_BETA"][0].get())
         filter_iris_x.mincutoff = IRIS_MIN_CUTOFF
@@ -494,7 +579,6 @@ class PainelConfiguracoesDebug:
         filter_iris_x.beta = IRIS_BETA
         filter_iris_y.beta = IRIS_BETA
 
-        # Atualiza filtro da cabeça
         FILTER_MIN_CUTOFF = float(self.sliders["FILTER_MIN_CUTOFF"][0].get())
         FILTER_BETA = float(self.sliders["FILTER_BETA"][0].get())
         filter_head_x.mincutoff = FILTER_MIN_CUTOFF
@@ -510,12 +594,14 @@ class PainelConfiguracoesDebug:
         INVERTER_IRIS_Y = bool(self.var_inv_y.get())
 
         if self.visivel:
-            self.lbl_tele_head.configure(text=f"Cabeça (Y/P): {head_y:+6.1f}° / {head_p:+6.1f}°")
+            self.lbl_tele_head.configure(
+                text=f"Cabeça ({PESO_HIBRIDO_CABECA*100:3.0f}%): {head_ef_y:+5.1f}° / {head_ef_p:+5.1f}°  (Puro: {head_y:+5.1f}°/{head_p:+5.1f}°)"
+            )
             self.lbl_tele_eye.configure(
-                text=f"Olhos  (Y/P): {eye_y:+6.1f}° / {eye_p:+6.1f}°  (Norm X:{norm_ix:+.2f} Y:{norm_iy:+.2f})"
+                text=f"Olhos  ({PESO_HIBRIDO_OLHOS*100:3.0f}%): {eye_ef_y:+5.1f}° / {eye_ef_p:+5.1f}°  (Puro: {eye_y:+5.1f}°/{eye_p:+5.1f}°)"
             )
             self.lbl_tele_total.configure(
-                text=f"Final  (Y/P): {total_y:+6.1f}° / {total_p:+6.1f}°  | EAR: {ear_val:.2f}"
+                text=f"Final  ({MODO_RASTREAMENTO[:3]}): {total_y:+5.1f}° / {total_p:+5.1f}°  | EAR: {ear_val:.2f}"
             )
 
         self.root.update_idletasks()
@@ -583,18 +669,14 @@ def calcular_angulos_solvepnp(face_landmarks, w, h):
 def calcular_deslocamento_iris(face_landmarks, w, h):
     """
     Ancora o sistema de coordenadas exclusivamente em pontos ósseos/tendíneos da órbita
-    (que NÃO se movem quando a íris gira) e aplica o fator anatômico de excursão ocular
-    para que olhar nas bordas da tela produza ~0.45 a 0.60 de deslocamento normalizado.
+    (que NÃO se movem quando a íris gira) e aplica o fator anatômico de excursão ocular.
     """
-    # Fatores anatômicos: na malha do MediaPipe, o curso total da íris do centro até a
-    # borda da tela representa ~4.5% da largura orbital em X e ~2.5% em Y.
     FATOR_ANATOMICO_X = 10.0
     FATOR_ANATOMICO_Y = 18.0
 
     olhos_config = [
         # Olho 1 (Esquerdo na malha do MediaPipe)
         {
-            # Apenas pontos ósseos/cantais rígidos (sem pontos móveis da pálpebra interna)
             "canto_a": [33, 130, 226, 247, 30],
             "canto_b": [133, 243, 190, 112, 56],
             "iris":    [468, 469, 470, 471, 472],
@@ -630,7 +712,6 @@ def calcular_deslocamento_iris(face_landmarks, w, h):
         if p_dir[0] < p_esq[0]:
             p_esq, p_dir = p_dir, p_esq
 
-        # Na íris, damos peso dobrado ao ponto central (468/473) + média dos 4 cardeais
         pts_i = np.array([[face_landmarks[i].x * w, face_landmarks[i].y * h] for i in cfg["iris"]], dtype=np.float64)
         for p in pts_i:
             todos_pts_debug.append((int(p[0]), int(p[1])))
@@ -648,7 +729,6 @@ def calcular_deslocamento_iris(face_landmarks, w, h):
         if largura_olho < 1e-6:
             continue
 
-        # Base ortonormal local do olho
         u_x = vetor_olho / largura_olho
         u_y = np.array([u_x[1], -u_x[0]], dtype=np.float64)
 
@@ -682,6 +762,35 @@ def calcular_deslocamento_iris(face_landmarks, w, h):
     return media_dx, media_dy, pontos_iris_2d, cantos_2d, todos_pts_debug
 
 
+# ─── FUNÇÃO 1.2: CORREÇÃO ESFÉRICA E ASSIMÉTRICA DAS BORDAS ──────────────
+def corrigir_nao_linearidade_olhar(dx_centrado, dy_centrado, head_yaw_cal, head_pitch_cal):
+    """
+    Corrige os 3 efeitos físicos que degradam a precisão longe do centro:
+    1. Paralaxe córnea-cabeça quando o pescoço gira.
+    2. Compressão esférica (foreshortening cos(theta)) nas extremidades via curva Power-Law.
+    3. Assimetria anatômica entre olhar para cima vs. olhar para baixo (oclusão palpebral).
+    """
+    dx_sem_paralaxe = dx_centrado - (head_yaw_cal * COMPENSACAO_PARALAXE)
+    dy_sem_paralaxe = dy_centrado - (head_pitch_cal * COMPENSACAO_PARALAXE)
+
+    REF_BORDA = 0.42
+    nx = dx_sem_paralaxe / REF_BORDA
+    ny = dy_sem_paralaxe / REF_BORDA
+
+    nx_curvo = math.copysign(abs(nx) ** EXPOENTE_CURVA_OLHO, nx)
+    ny_curvo = math.copysign(abs(ny) ** EXPOENTE_CURVA_OLHO, ny)
+
+    if ny_curvo < 0:  # Olhando para baixo (Pitch negativo)
+        ny_curvo *= GANHO_EXTRA_BAIXO
+    else:             # Olhando para cima (Pitch positivo)
+        ny_curvo *= GANHO_EXTRA_CIMA
+
+    dx_corrigido = nx_curvo * REF_BORDA
+    dy_corrigido = ny_curvo * REF_BORDA
+
+    return dx_corrigido, dy_corrigido
+
+
 # ─── FUNÇÃO 2: CONTROLADOR DO MOUSE ──────────────────────────────────────
 def mouse_mover():
     global mouse_target, running
@@ -711,11 +820,16 @@ def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, 
     tela = np.zeros((MONITOR_HEIGHT, MONITOR_WIDTH, 3), dtype=np.uint8)
     est_x, est_y = pos_estimada
 
+    if modo_atual == "HIBRIDO":
+        info_mix = f"HIBRIDO ({PESO_HIBRIDO_CABECA*100:.0f}% Cabeca + {PESO_HIBRIDO_OLHOS*100:.0f}% Olhos)"
+    else:
+        info_mix = modo_atual
+
     if estado == ESTADO_CALIBRACAO_INICIAL:
         msg1 = "OLHE PARA O PONTO CENTRAL E PRESSIONE 'C' PARA CALIBRAR"
         cv2.putText(tela, msg1, (CENTER_X - 480, CENTER_Y - 90), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
 
-        msg_modo = f"Modo: {modo_atual} ('G' alterna modo | 'D' abre/fecha Menu de Sliders)"
+        msg_modo = f"Modo: {info_mix} | 'G' alterna | 'D' Sliders"
         cv2.putText(tela, msg_modo, (CENTER_X - 440, CENTER_Y - 45), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 0), 2)
 
         if ja_calibrado:
@@ -741,14 +855,14 @@ def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, 
         alvo_x, alvo_y = PONTOS_3X3[idx_ponto]
 
         if not em_contagem:
-            info_txt = f"[{modo_atual}] Ponto {idx_ponto + 1}/9 - Olhe para o ponto e pressione ENTER para iniciar"
-            cv2.putText(tela, info_txt, (CENTER_X - 460, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+            info_txt = f"[{info_mix}] Ponto {idx_ponto + 1}/9 - Olhe para o ponto e pressione ENTER"
+            cv2.putText(tela, info_txt, (CENTER_X - 480, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2)
             cv2.circle(tela, (alvo_x, alvo_y), 28, (0, 255, 255), 2)
         else:
             tempo_restante = max(0.0, TEMPO_POR_PONTO - tempo_decorrido)
-            info_txt = (f"[{modo_atual}] Ponto {idx_ponto + 1}/9 - Capturando ({qtd_amostras}/{AMOSTRAS_POR_PONTO}) | "
-                        f"Tempo restante: {tempo_restante:.1f}s")
-            cv2.putText(tela, info_txt, (CENTER_X - 430, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+            info_txt = (f"[{info_mix}] Ponto {idx_ponto + 1}/9 - Capturando ({qtd_amostras}/{AMOSTRAS_POR_PONTO}) | "
+                        f"Restante: {tempo_restante:.1f}s")
+            cv2.putText(tela, info_txt, (CENTER_X - 460, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
 
             progresso_angulo = int(min(1.0, tempo_decorrido / TEMPO_POR_PONTO) * 360)
             cv2.ellipse(tela, (alvo_x, alvo_y), (28, 28), -90, 0, progresso_angulo, (0, 255, 0), 3)
@@ -772,7 +886,7 @@ def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, 
 # ─── PROGRAMA PRINCIPAL ──────────────────────────────────────────────────
 
 NOME_JANELA_CALIB = "Tela de Calibracao e Precisao"
-NOME_JANELA_CAM = "TCC Hybrid Gaze Tracker (SolvePnP + Iris)"
+NOME_JANELA_CAM = "TCC Hybrid Gaze Tracker (Mix Cabeca + Olhos)"
 
 cv2.namedWindow(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN)
 cv2.setWindowProperty(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
@@ -795,8 +909,11 @@ if not cap.isOpened():
 
 pitch = yaw = roll = 0.0
 iris_x_raw = iris_y_raw = 0.0
+dx_corr = dy_corr = 0.0
 head_yaw_filt = head_pitch_filt = 0.0
 eye_yaw_filt = eye_pitch_filt = 0.0
+head_efetivo_yaw = head_efetivo_pitch = 0.0
+eye_efetivo_yaw = eye_efetivo_pitch = 0.0
 yaw_final = pitch_final = 0.0
 ear_esquerdo = 0.30
 screen_x, screen_y = CENTER_X, CENTER_Y
@@ -849,14 +966,21 @@ with FaceLandmarker.create_from_options(options) as landmarker:
             ear_esquerdo = calcular_ear(face_landmarks, w, h, LEFT_EYE)
             piscando_agora = ear_esquerdo < (EAR_THRESHOLD + EAR_FREEZE_MARGIN)
 
-            # 4. Conversão em graus equivalentes a partir do centro calibrado
+            # 4. Conversão em graus com Correção Esférica e Assimétrica nas Bordas
             head_yaw_bruto = yaw - offset_yaw
             head_pitch_bruto = pitch - offset_pitch
 
-            eye_yaw_bruto = (iris_x_raw - offset_iris_x) * GANHO_IRIS_YAW
-            eye_pitch_bruto = (iris_y_raw - offset_iris_y) * GANHO_IRIS_PITCH
+            dx_corr, dy_corr = corrigir_nao_linearidade_olhar(
+                iris_x_raw - offset_iris_x,
+                iris_y_raw - offset_iris_y,
+                head_yaw_bruto,
+                head_pitch_bruto
+            )
 
-            # 5. Filtragem em paralelo (Sem cascata duplicada!)
+            eye_yaw_bruto = dx_corr * GANHO_IRIS_YAW
+            eye_pitch_bruto = dy_corr * GANHO_IRIS_PITCH
+
+            # 5. Filtragem em paralelo e Fusão Ponderada (Equilíbrio Cabeça vs. Olhos)
             if not piscando_agora:
                 head_yaw_filt = filter_head_x.filter(head_yaw_bruto)
                 head_pitch_filt = filter_head_y.filter(head_pitch_bruto)
@@ -864,16 +988,31 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                 eye_yaw_filt = filter_iris_x.filter(eye_yaw_bruto)
                 eye_pitch_filt = filter_iris_y.filter(eye_pitch_bruto)
 
-                # 6. Fusão conforme o modo selecionado
+                # 6. Aplicação dos pesos de influência conforme o modo selecionado
                 if MODO_RASTREAMENTO == "HIBRIDO":
-                    yaw_final = head_yaw_filt + eye_yaw_filt
-                    pitch_final = head_pitch_filt + eye_pitch_filt
+                    head_efetivo_yaw = head_yaw_filt * PESO_HIBRIDO_CABECA
+                    head_efetivo_pitch = head_pitch_filt * PESO_HIBRIDO_CABECA
+                    eye_efetivo_yaw = eye_yaw_filt * PESO_HIBRIDO_OLHOS
+                    eye_efetivo_pitch = eye_pitch_filt * PESO_HIBRIDO_OLHOS
+
+                    yaw_final = head_efetivo_yaw + eye_efetivo_yaw
+                    pitch_final = head_efetivo_pitch + eye_efetivo_pitch
                 elif MODO_RASTREAMENTO == "OLHOS":
-                    yaw_final = eye_yaw_filt
-                    pitch_final = eye_pitch_filt
+                    head_efetivo_yaw = 0.0
+                    head_efetivo_pitch = 0.0
+                    eye_efetivo_yaw = eye_yaw_filt
+                    eye_efetivo_pitch = eye_pitch_filt
+
+                    yaw_final = eye_efetivo_yaw
+                    pitch_final = eye_efetivo_pitch
                 else:  # "CABECA"
-                    yaw_final = head_yaw_filt
-                    pitch_final = head_pitch_filt
+                    head_efetivo_yaw = head_yaw_filt
+                    head_efetivo_pitch = head_pitch_filt
+                    eye_efetivo_yaw = 0.0
+                    eye_efetivo_pitch = 0.0
+
+                    yaw_final = head_efetivo_yaw
+                    pitch_final = head_efetivo_pitch
 
                 raw_x = np.interp(yaw_final, [-SENSIBILIDADE_YAW, SENSIBILIDADE_YAW], [0, MONITOR_WIDTH])
                 raw_y = np.interp(pitch_final, [-SENSIBILIDADE_PITCH, SENSIBILIDADE_PITCH], [MONITOR_HEIGHT, 0])
@@ -919,18 +1058,20 @@ with FaceLandmarker.create_from_options(options) as landmarker:
             for pt_i in pts_iris:
                 cv2.circle(frame, pt_i, 3, (0, 255, 255), -1)
 
-            cv2.putText(frame, f"Modo: {MODO_RASTREAMENTO} ('G') | Debug ('D')", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 200, 0), 2)
-            cv2.putText(frame, f"Final Y/P: {yaw_final:.1f} / {pitch_final:.1f}", (15, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
-            cv2.putText(frame, f"Olho  Y/P: {eye_yaw_filt:.1f} / {eye_pitch_filt:.1f}", (15, 86), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
-            cv2.putText(frame, "Mouse: ATIVADO" if mouse_control_enabled else "Mouse: PAUSADO", (15, 114),
+            cv2.putText(frame, f"Modo: {MODO_RASTREAMENTO} ({PESO_HIBRIDO_CABECA*100:.0f}%C / {PESO_HIBRIDO_OLHOS*100:.0f}%O)", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 200, 0), 2)
+            cv2.putText(frame, f"Final Y/P:  {yaw_final:.1f} / {pitch_final:.1f}", (15, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+            cv2.putText(frame, f"Cabeca Ef.: {head_efetivo_yaw:.1f} / {head_efetivo_pitch:.1f}", (15, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 180, 100), 2)
+            cv2.putText(frame, f"Olhos  Ef.: {eye_efetivo_yaw:.1f} / {eye_efetivo_pitch:.1f}", (15, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+            cv2.putText(frame, "Mouse: ATIVADO" if mouse_control_enabled else "Mouse: PAUSADO", (15, 134),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0) if mouse_control_enabled else (0, 0, 255), 2)
-            cv2.putText(frame, f"EAR: {ear_esquerdo:.2f}", (15, 142), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2)
+            cv2.putText(frame, f"EAR: {ear_esquerdo:.2f}", (15, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2)
 
         # ─── SINCRONIZAÇÃO COM O PAINEL DE SLIDERS EM TEMPO REAL ─────────
         painel_debug.sincronizar_e_atualizar(
             head_yaw_filt, head_pitch_filt,
             eye_yaw_filt, eye_pitch_filt,
-            iris_x_raw - offset_iris_x, iris_y_raw - offset_iris_y,
+            head_efetivo_yaw, head_efetivo_pitch,
+            eye_efetivo_yaw, eye_efetivo_pitch,
             yaw_final, pitch_final, ear_esquerdo
         )
 
@@ -955,6 +1096,9 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                     erro_y = abs(alvo_y - screen_y)
                     erro_euclidiano = math.hypot(alvo_x - screen_x, alvo_y - screen_y)
 
+                    peso_c_csv = PESO_HIBRIDO_CABECA if MODO_RASTREAMENTO == "HIBRIDO" else (1.0 if MODO_RASTREAMENTO == "CABECA" else 0.0)
+                    peso_o_csv = PESO_HIBRIDO_OLHOS if MODO_RASTREAMENTO == "HIBRIDO" else (1.0 if MODO_RASTREAMENTO == "OLHOS" else 0.0)
+
                     with open(caminho_csv_atual, mode='a', newline='', encoding='utf-8') as f:
                         writer = csv.writer(f)
                         writer.writerow([
@@ -962,12 +1106,13 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                             amostras_coletadas,
                             f"{tempo_decorrido:.2f}",
                             MODO_RASTREAMENTO,
+                            f"{peso_c_csv:.2f}", f"{peso_o_csv:.2f}",
                             alvo_x, alvo_y,
                             screen_x, screen_y,
                             erro_x, erro_y, f"{erro_euclidiano:.2f}",
                             f"{yaw_final:.2f}", f"{pitch_final:.2f}",
-                            f"{head_yaw_filt:.2f}", f"{head_pitch_filt:.2f}",
-                            f"{eye_yaw_filt:.2f}", f"{eye_pitch_filt:.2f}",
+                            f"{head_efetivo_yaw:.2f}", f"{head_efetivo_pitch:.2f}",
+                            f"{eye_efetivo_yaw:.2f}", f"{eye_efetivo_pitch:.2f}",
                             f"{roll:.2f}",
                             nome_foto
                         ])
@@ -1016,7 +1161,6 @@ with FaceLandmarker.create_from_options(options) as landmarker:
         # ─── CAPTURA UNIFICADA DE ATALHOS (OPENCV + TKINTER + CASE-INSENSITIVE) ─
         key_cv = cv2.waitKey(1) & 0xFF
         if key_cv != 255:
-            # Converte letras maiúsculas (Caps Lock) para minúsculas automaticamente
             if 65 <= key_cv <= 90:
                 key_cv += 32
             key = key_cv
