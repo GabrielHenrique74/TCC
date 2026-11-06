@@ -135,3 +135,5 @@ if EXIBIR_JANELA_GRAFICO:
 plt.close('all')
 print("Programa finalizado.")
 sys.exit(0)
+
+
