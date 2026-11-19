@@ -1,0 +1,91 @@
+{
+  "tela": {
+    "largura_px": 2880,
+    "altura_px": 1800,
+    "largura_mm": 344.0,
+    "altura_mm": 215.0,
+    "fonte": "EDID",
+    "diagonal_pol": 15.97,
+    "px_por_mm": 8.3721
+  },
+  "camera": {
+    "fonte": "índice 0",
+    "largura": 640,
+    "altura": 480,
+    "fps_medido": 29.76538624886625,
+    "fourcc": "YUY2",
+    "exposicao": "travada (-5)",
+    "foco": "automático",
+    "resolucoes_testadas": [
+      {
+        "pedida": [
+          1920,
+          1080
+        ],
+        "obtida": [
+          1920,
+          1080
+        ],
+        "fps": 5.0
+      },
+      {
+        "pedida": [
+          1280,
+          720
+        ],
+        "obtida": [
+          1280,
+          720
+        ],
+        "fps": 5.0
+      },
+      {
+        "pedida": [
+          640,
+          480
+        ],
+        "obtida": [
+          640,
+          480
+        ],
+        "fps": 29.9
+      }
+    ]
+  },
+  "intrinsecos": {
+    "fonte": "estimado (f = largura; rode calibrar_camera.py)",
+    "rms_px": null,
+    "K": [
+      [
+        640.0,
+        0.0,
+        320.0
+      ],
+      [
+        0.0,
+        640.0,
+        240.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "dist": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "escala_dpi_windows": 2.0,
+  "camera_acima_mm": 30.0,
+  "escala_mm_por_unidade": 0.2068728379932107,
+  "escala_fonte": "iris",
+  "modo_rastreamento": "HIBRIDO",
+  "calibracao_17p": true,
+  "modo_dpi": "per-monitor",
+  "data": "2026-11-18T20:33:26"
+}
