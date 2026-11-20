@@ -1,3 +1,11 @@
+# DPI-aware ANTES de qualquer outra coisa (pyautogui, OpenCV e Tk passam a usar pixels físicos)
+import hardware_auto
+MODO_DPI = hardware_auto.ativar_dpi_awareness()
+
+import json
+import unicodedata
+from collections import deque
+
 import cv2
 import mediapipe as mp
 import numpy as np
@@ -16,13 +24,45 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python.vision import FaceLandmarker, FaceLandmarkerOptions
 from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTaskRunningMode
 
-from calibrador_gaze import CalibradorOlhar, AmostraOlhar, amostra_de_pose
+from calibrador_gaze import (
+    CalibradorOlhar, AmostraOlhar, amostra_de_pose, EstimadorEscalaIris, MM_POR_UNIDADE_PADRAO,
+    OLHOS_ATRAS_DO_NARIZ_MM
+)
 
 # =========================================================================
 # ─── HIPERPARÂMETROS E CONFIGURAÇÕES INICIAIS ────────────────────────────
 # =========================================================================
 
-CAMERA_URL = 0 
+CAMERA_URL = 0
+
+# ─── CÂMERA (negociação automática) ──────────────────────────────────────
+# Usa a MAIOR resolução da lista que a câmera aceita E entrega com FPS medido >= mínimo.
+# Para forçar uma resolução, deixe só ela na lista. Mantenha igual ao calibrar_camera.py.
+CAMERA_RESOLUCOES = [(1920, 1080), (1280, 720), (640, 480)]
+CAMERA_FPS_DESEJADO = 30
+CAMERA_FPS_MINIMO = 24
+CAMERA_TRAVAR_EXPOSICAO = True        # trava exposição/foco após estabilizar (desfaz se o brilho mudar)
+ARQUIVO_INTRINSECOS = "camera_intrinsecos.json"   # gerado por calibrar_camera.py (opcional)
+
+# ─── TELA ────────────────────────────────────────────────────────────────
+# None = lê o tamanho físico do EDID do monitor principal. Preencha só se o EDID falhar
+# (projetor, TV, adaptador) — o tamanho detectado aparece na tela inicial e no console.
+TELA_LARGURA_MM_MANUAL = None
+TELA_ALTURA_MM_MANUAL = None
+TELA_DIAGONAL_POL_FALLBACK = 34.0     # usada só se o EDID falhar e não houver valor manual
+CAMERA_ACIMA_MM = 30.0                # distância da lente até a borda superior da área visível (medir!)
+
+# ─── GUIA DE POSICIONAMENTO NA WEBCAM (oval verde) ──────────────────────
+# Largura do rosto em fração da largura do quadro (4:3 equivalente), como no script original.
+GUIA_ROSTO_LARGURA_MIN = 0.28   # menor que isso = "APROXIME-SE MAIS"
+GUIA_ROSTO_LARGURA_MAX = 0.45   # maior que isso = "AFASTE-SE UM POUCO"
+
+# ─── PISCADAS ────────────────────────────────────────────────────────────
+# EAR (abertura do olho) relativo à linha de base da própria pessoa, medida continuamente.
+PISCADA_FATOR_FECHAR = 0.55           # fechado se EAR < 55% da linha de base
+PISCADA_FATOR_ABRIR = 0.72            # reaberto quando EAR > 72% da linha de base
+PISCADA_ESPERA_S = 0.10               # segura a íris mais um pouco após reabrir (landmarks estabilizam)
+PISCADA_MAX_S = 0.50                  # "fechado" por mais que isso não é piscada (ex.: olhar p/ baixo)
 
 MODO_RASTREAMENTO = "HIBRIDO"
 SENSIBILIDADE_YAW = 20.0
@@ -47,6 +87,13 @@ COMPENSACAO_PARALAXE = 0.001
 
 ZONA_MORTA_MOUSE = 8.0
 TAXA_ATUALIZACAO_MOUSE = 0.005
+SUAVIZACAO_MOUSE = 0.35          # 0..1 por tick da thread do mouse (1 = sem suavização)
+
+# ─── CLIQUE POR PERMANÊNCIA (DWELL TIME) ─────────────────────────────────
+DWELL_ATIVO_INICIAL = True       # dwell já vem ligado ao entrar no modo mouse
+DWELL_TEMPO_S = 1.2              # tempo parado (s) dentro do raio para disparar o clique
+DWELL_RAIO_PX = 45               # raio de tolerância (px) em torno do ponto de ancoragem
+DWELL_FLASH_S = 0.30             # duração do anel "cheio" mostrado após o clique
 
 FILTER_MIN_CUTOFF = 0.005
 FILTER_BETA = 0.030
@@ -60,7 +107,27 @@ KEY_NOVO_TESTE = ord('t')
 KEY_TROCAR_MODO = ord('g')
 KEY_PAINEL_DEBUG = ord('d')
 KEY_REINICIAR = ord('r')
+KEY_TOGGLE_DWELL = ord('k')
 KEYS_ENTER = (13, 10)
+
+TECLAS_ATALHO = (
+    KEY_SAIR, KEY_CALIBRAR, KEY_PRE_CALIB_9P, KEY_TOGGLE_MOUSE, KEY_NOVO_TESTE,
+    KEY_TROCAR_MODO, KEY_PAINEL_DEBUG, KEY_REINICIAR, KEY_TOGGLE_DWELL
+)
+
+# Teclas globais (funcionam com QUALQUER programa em foco — essenciais no modo mouse,
+# pois o clique por dwell tira o foco desta aplicação). São registradas com RegisterHotKey,
+# então o outro programa NÃO recebe a tecla (sem conflito com F10 = menu do Windows, etc.)
+VK_F8 = 0x77   # liga/desliga controle do mouse
+VK_F9 = 0x78   # liga/desliga clique por dwell
+VK_F10 = 0x79  # troca o modo: HIBRIDO -> CABECA -> OLHOS
+
+# Modificadores do RegisterHotKey
+MOD_ALT, MOD_CONTROL, MOD_SHIFT = 0x0001, 0x0002, 0x0004
+# Fechar: Ctrl+Shift+Q. Não é só "Q" porque um atalho global captura a tecla em TODOS os
+# programas (não daria para digitar "q"); e não é Ctrl+Alt+Q porque no ABNT2 AltGr = Ctrl+Alt
+# e AltGr+Q digita "/".
+ATALHO_GLOBAL_SAIR = (MOD_CONTROL | MOD_SHIFT, ord('Q'))
 
 USAR_VALIDACAO_9_PONTOS = True
 TEMPO_PRE_CALIB_PONTO = 1.5
@@ -73,12 +140,7 @@ MARGEM_GRADE = 0.15
 PASTA_SAIDA = "dados_precisao_tcc"
 
 USAR_CALIBRADOR_NOVO = True
-diagonal_mm = 34.0 * 25.4
-fator_aspecto = math.sqrt((21.0 ** 2) + (9.0 ** 2))
-LARGURA_TELA_MM = round((21.0 / fator_aspecto) * diagonal_mm, 1)
-ALTURA_TELA_MM = round((9.0 / fator_aspecto) * diagonal_mm, 1)
 
-CAMERA_ACIMA_MM = 30.0
 ESCALA_FILTRO_IRIS_X = 38.0
 ESCALA_FILTRO_IRIS_Y = 42.0
 POS_MIN_CUTOFF = 0.5
@@ -95,7 +157,18 @@ pyautogui.FAILSAFE = False
 MONITOR_WIDTH, MONITOR_HEIGHT = pyautogui.size()
 CENTER_X = MONITOR_WIDTH // 2
 CENTER_Y = MONITOR_HEIGHT // 2
+
+# Tamanho físico da tela detectado automaticamente (EDID) — antes era fixo em 34" 21:9
+INFO_TELA = hardware_auto.detectar_tela(
+    MONITOR_WIDTH, MONITOR_HEIGHT,
+    TELA_LARGURA_MM_MANUAL, TELA_ALTURA_MM_MANUAL, TELA_DIAGONAL_POL_FALLBACK
+)
+LARGURA_TELA_MM = INFO_TELA.largura_mm
+ALTURA_TELA_MM = INFO_TELA.altura_mm
+PX_POR_MM_TELA = INFO_TELA.px_por_mm
+print(f"[Tela] {INFO_TELA.resumo()} | DPI: {MODO_DPI} (escala Windows {hardware_auto.escala_dpi_windows():.0%})")
 mouse_control_enabled = False
+dwell_click_enabled = DWELL_ATIVO_INICIAL
 
 mouse_target = [CENTER_X, CENTER_Y]
 mouse_lock = threading.Lock()
@@ -208,8 +281,29 @@ _MAPA_VK_ATALHOS = {
     ord('G'): KEY_TROCAR_MODO,
     ord('D'): KEY_PAINEL_DEBUG,
     ord('R'): KEY_REINICIAR,
+    ord('K'): KEY_TOGGLE_DWELL,
 }
 _estado_vk_anterior = {vk: False for vk in _MAPA_VK_ATALHOS}
+
+# (modificadores, tecla virtual) -> ação
+_MAPA_VK_GLOBAIS = {
+    (0, VK_F8): KEY_TOGGLE_MOUSE,
+    (0, VK_F9): KEY_TOGGLE_DWELL,
+    (0, VK_F10): KEY_TROCAR_MODO,
+    ATALHO_GLOBAL_SAIR: KEY_SAIR,
+}
+_estado_vk_global_anterior = {combo: False for combo in _MAPA_VK_GLOBAIS}
+_VK_DOS_MODIFICADORES = {MOD_CONTROL: 0x11, MOD_SHIFT: 0x10, MOD_ALT: 0x12}
+
+
+def nome_atalho(combo):
+    mods, vk = combo
+    partes = [nome for bit, nome in ((MOD_CONTROL, "Ctrl"), (MOD_ALT, "Alt"), (MOD_SHIFT, "Shift")) if mods & bit]
+    partes.append(f"F{vk - 0x6F}" if 0x70 <= vk <= 0x87 else chr(vk))
+    return "+".join(partes)
+# Teclas globais que caem no modo "polling" (GetAsyncKeyState) se o RegisterHotKey falhar
+_vk_globais_polling = list(_MAPA_VK_GLOBAIS)
+atalhos_globais = None   # criado no programa principal
 _ultimo_disparo_tecla = {}
 COOLDOWN_TECLA_S = 0.22
 
@@ -244,6 +338,58 @@ def obter_base_janela_cam(nome_cam):
     return fallback_y
 
 
+class AtalhosGlobais:
+    """Registra teclas globais com RegisterHotKey numa thread própria (a mensagem WM_HOTKEY
+    vai para a fila dessa thread, longe do laço de mensagens do Tk/OpenCV).
+    Teclas que outro programa já registrou ficam de fora e voltam para o modo polling."""
+
+    WM_HOTKEY = 0x0312
+    WM_QUIT = 0x0012
+    MOD_NOREPEAT = 0x4000
+
+    def __init__(self, mapa_combos):
+        self.fila = deque()
+        self.ids = {}
+        self.falharam = []
+        self._tid = None
+        if _user32 is None:
+            self.falharam = list(mapa_combos)
+            return
+        pronto = threading.Event()
+        threading.Thread(target=self._laco, args=(dict(mapa_combos), pronto), name="AtalhosGlobais", daemon=True).start()
+        pronto.wait(2.0)
+
+    def _laco(self, mapa_combos, pronto):
+        try:
+            self._tid = ctypes.windll.kernel32.GetCurrentThreadId()
+            for i, ((mods, vk), codigo) in enumerate(mapa_combos.items(), start=1):
+                if _user32.RegisterHotKey(None, i, self.MOD_NOREPEAT | mods, vk):
+                    self.ids[i] = codigo
+                else:
+                    self.falharam.append((mods, vk))
+        finally:
+            pronto.set()
+        msg = wintypes.MSG()
+        while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == self.WM_HOTKEY and msg.wParam in self.ids:
+                self.fila.append(self.ids[msg.wParam])
+        for i in self.ids:
+            _user32.UnregisterHotKey(None, i)
+
+    def obter(self):
+        return self.fila.popleft() if self.fila else -1
+
+    def limpar(self):
+        self.fila.clear()
+
+    def parar(self):
+        if self._tid is not None:
+            try:
+                _user32.PostThreadMessageW(self._tid, self.WM_QUIT, 0, 0)
+            except Exception:
+                pass
+
+
 def ler_tecla_unificada(painel_debug):
     agora = time.perf_counter()
 
@@ -251,6 +397,27 @@ def ler_tecla_unificada(painel_debug):
     if tecla_gui != -1:
         _ultimo_disparo_tecla[tecla_gui] = agora
         return tecla_gui
+
+    # Teclas globais (F8/F9/F10, Ctrl+Shift+Q): lidas SEM exigir foco nesta aplicação
+    if atalhos_globais is not None:
+        codigo = atalhos_globais.obter()
+        if codigo != -1:
+            _ultimo_disparo_tecla[codigo] = agora
+            return codigo
+    if _user32 is not None:
+        for combo in _vk_globais_polling:
+            mods, vk = combo
+            codigo = _MAPA_VK_GLOBAIS[combo]
+            pressionada_agora = bool(_user32.GetAsyncKeyState(vk) & 0x8000) and all(
+                _user32.GetAsyncKeyState(vk_mod) & 0x8000
+                for bit, vk_mod in _VK_DOS_MODIFICADORES.items() if mods & bit
+            )
+            estava_pressionada = _estado_vk_global_anterior[combo]
+            _estado_vk_global_anterior[combo] = pressionada_agora
+            if pressionada_agora and not estava_pressionada:
+                if agora - _ultimo_disparo_tecla.get(codigo, 0.0) >= COOLDOWN_TECLA_S:
+                    _ultimo_disparo_tecla[codigo] = agora
+                    return codigo
 
     digitando_entry = painel_debug.esta_digitando_entry()
 
@@ -279,7 +446,7 @@ def ler_tecla_unificada(painel_debug):
             key_cv += 32
         if key_cv in (13, 10):
             key_cv = 13
-        if key_cv in (13, KEY_SAIR, KEY_CALIBRAR, KEY_PRE_CALIB_9P, KEY_TOGGLE_MOUSE, KEY_NOVO_TESTE, KEY_TROCAR_MODO, KEY_PAINEL_DEBUG, KEY_REINICIAR):
+        if key_cv == 13 or key_cv in TECLAS_ATALHO:
             if agora - _ultimo_disparo_tecla.get(key_cv, 0.0) >= COOLDOWN_TECLA_S:
                 _ultimo_disparo_tecla[key_cv] = agora
                 return key_cv
@@ -352,14 +519,23 @@ def criar_pasta_teste(pasta_base, modo_atual):
             "Roll", "Arquivo_Foto",
             "Rodada", "Poly_X", "Poly_Y", "Novo_X", "Novo_Y",
             "Sinal_Yaw", "Sinal_Pitch", "Sinal_Iris_X", "Sinal_Iris_Y",
-            "Sinal_NX", "Sinal_NY", "Sinal_Z_mm"
+            "Sinal_NX", "Sinal_NY", "Sinal_Z_mm",
+            "Distancia_mm", "Erro_Graus", "Piscando"
         ])
+
+    # Tudo o que influencia o resultado (tela, câmera, intrínsecos, escala...) junto dos dados
+    try:
+        with open(os.path.join(caminho_subpasta, f"config_sessao_{ts}.json"), "w", encoding="utf-8") as f:
+            json.dump(obter_metadados_sessao(), f, indent=2, ensure_ascii=False, default=str)
+    except Exception as e:
+        print(f"Aviso: não foi possível salvar config_sessao.json ({e})")
 
     return caminho_subpasta, caminho_csv, ts
 
 
 def preparar_miniatura_colagem(frame_bgr, idx_ponto, total_pontos, alvo_xy, erro_medio_ponto, eh_calibracao=False, pose_str=""):
-    thumb_w, thumb_h = 480, 360
+    thumb_w = 480
+    thumb_h = int(round(thumb_w * frame_bgr.shape[0] / frame_bgr.shape[1]))   # mantém a proporção da câmera
     img = cv2.resize(frame_bgr, (thumb_w, thumb_h), interpolation=cv2.INTER_AREA)
 
     cv2.rectangle(img, (0, thumb_h - 42), (thumb_w, thumb_h), (18, 18, 22), -1)
@@ -378,7 +554,8 @@ def preparar_miniatura_colagem(frame_bgr, idx_ponto, total_pontos, alvo_xy, erro
     return img
 
 
-def salvar_colagem(lista_imagens, caminho_destino, modo_atual, ts_sessao, eh_calibracao=False, lista_erros_medios=None):
+def salvar_colagem(lista_imagens, caminho_destino, modo_atual, ts_sessao, eh_calibracao=False, lista_erros_medios=None,
+                   lista_erros_graus=None):
     if not lista_imagens:
         return
 
@@ -400,7 +577,9 @@ def salvar_colagem(lista_imagens, caminho_destino, modo_atual, ts_sessao, eh_cal
     else:
         erro_global = float(np.mean(lista_erros_medios)) if lista_erros_medios else 0.0
         tag_cal = "17 Pontos" if usar_calibracao_9p else "1 Ponto Central"
-        titulo = f"VALIDACAO TCC ({n} PONTOS) | Modo: {modo_atual} ({tag_cal}) | Erro Medio Global: {erro_global:.1f} px | {ts_sessao}"
+        graus_validos = [g for g in (lista_erros_graus or []) if np.isfinite(g)]
+        txt_graus = f" ({np.mean(graus_validos):.2f} graus)" if graus_validos else ""
+        titulo = f"VALIDACAO TCC ({n} PONTOS) | Modo: {modo_atual} ({tag_cal}) | Erro Medio Global: {erro_global:.1f} px{txt_graus} | {ts_sessao}"
         cor_linha = (56, 189, 248)
 
     cv2.putText(colagem, titulo, (20, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2, cv2.LINE_AA)
@@ -416,18 +595,91 @@ def salvar_colagem(lista_imagens, caminho_destino, modo_atual, ts_sessao, eh_cal
     cv2.imwrite(caminho_destino, colagem)
 
 
+def px_para_graus(erro_px, distancia_mm):
+    """Erro na tela (px) -> ângulo visual (graus) = atan(erro_mm / distância olho-tela).
+    Aproximação padrão na literatura de eye tracking (exata no centro da tela)."""
+    try:
+        d = float(distancia_mm)
+        if not np.isfinite(d) or d <= 0:
+            return float("nan")
+        return math.degrees(math.atan((float(erro_px) / PX_POR_MM_TELA) / d))
+    except (TypeError, ValueError):
+        return float("nan")
+
+
 def resumir_validacao(caminho_csv):
+    """Resumo por rodada e por estimador: ACURÁCIA (erro médio até o alvo) e PRECISÃO
+    (dispersão RMS das amostras em torno da própria média, por ponto), em px e em graus.
+    Imprime e salva em resumo_validacao_*.txt na pasta do teste."""
     with open(caminho_csv, newline='', encoding='utf-8') as f:
         linhas = list(csv.DictReader(f))
+    if not linhas:
+        return []
 
-    for rodada in dict.fromkeys(linha["Rodada"] for linha in linhas):
-        for nome, col_x, col_y in (("Polinomio antigo", "Poly_X", "Poly_Y"), ("Prior fisico", "Novo_X", "Novo_Y")):
-            erros = [
-                math.hypot(float(l[col_x]) - float(l["Alvo_X"]), float(l[col_y]) - float(l["Alvo_Y"]))
-                for l in linhas if l["Rodada"] == rodada and l[col_x] != ""
-            ]
-            if erros:
-                print(f"[Resumo | {rodada}] {nome}: {np.mean(erros):.1f}px em {len(erros)} amostras")
+    def _f(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return float("nan")
+
+    saida = [
+        f"Tela: {INFO_TELA.resumo()}",
+        f"Câmera: {INFO_CAMERA.resumo() if INFO_CAMERA else 'n/d'}",
+        f"Intrínsecos: {INTRINSECOS.resumo(INFO_CAMERA.largura) if INFO_CAMERA else 'n/d'}",
+        f"Escala mm/unidade: {escala_mm_em_uso:.4f} ({'íris' if escala_confiavel else 'padrão'})",
+        "",
+    ]
+    estimadores = (("Final (usado)", "Estimado_X", "Estimado_Y"),
+                   ("Polinomio antigo", "Poly_X", "Poly_Y"),
+                   ("Prior fisico", "Novo_X", "Novo_Y"))
+
+    for rodada in dict.fromkeys(l["Rodada"] for l in linhas):
+        da_rodada = [l for l in linhas if l["Rodada"] == rodada]
+        n_pisc = sum(1 for l in da_rodada if l.get("Piscando") == "1")
+        dists = [_f(l.get("Distancia_mm")) for l in da_rodada]
+        dists = [d for d in dists if np.isfinite(d)]
+        saida.append(f"[{rodada}] {len(da_rodada)} amostras | distância média "
+                     f"{(np.mean(dists) if dists else float('nan')):.0f} mm | amostras durante piscada: {n_pisc}")
+
+        for nome, cx, cy in estimadores:
+            validas = [l for l in da_rodada if l.get(cx, "") != "" and l.get(cy, "") != ""]
+            if not validas:
+                continue
+            erros_px, erros_g = [], []
+            for l in validas:
+                e = math.hypot(_f(l[cx]) - _f(l["Alvo_X"]), _f(l[cy]) - _f(l["Alvo_Y"]))
+                erros_px.append(e)
+                erros_g.append(px_para_graus(e, l.get("Distancia_mm")))
+
+            prec_px, prec_g = [], []
+            for pid in dict.fromkeys(l["Ponto_ID"] for l in validas):
+                pts = np.array([[_f(l[cx]), _f(l[cy])] for l in validas if l["Ponto_ID"] == pid])
+                if len(pts) < 2:
+                    continue
+                rms = float(np.sqrt(np.mean(np.sum((pts - pts.mean(axis=0)) ** 2, axis=1))))
+                prec_px.append(rms)
+                d_pt = [_f(l.get("Distancia_mm")) for l in validas if l["Ponto_ID"] == pid]
+                prec_g.append(px_para_graus(rms, np.nanmean(d_pt) if d_pt else float("nan")))
+
+            g_ok = [g for g in erros_g if np.isfinite(g)]
+            pg_ok = [g for g in prec_g if np.isfinite(g)]
+            saida.append(
+                f"   {nome:17s} acurácia: {np.mean(erros_px):6.1f} px"
+                + (f" = {np.mean(g_ok):.2f}°" if g_ok else "")
+                + (f" | precisão RMS: {np.mean(prec_px):5.1f} px" if prec_px else "")
+                + (f" = {np.mean(pg_ok):.2f}°" if pg_ok else "")
+                + f"  ({len(validas)} amostras)"
+            )
+
+    print("\n".join(saida))
+    try:
+        pasta = os.path.dirname(caminho_csv)
+        sufixo = os.path.basename(caminho_csv).replace("catalogo_pontos_", "").replace(".csv", "")
+        with open(os.path.join(pasta, f"resumo_validacao_{sufixo}.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(saida) + "\n")
+    except Exception as e:
+        print(f"Aviso: não foi possível salvar o resumo ({e})")
+    return saida
 
 
 class CalibradorPolinomial9Pontos:
@@ -601,7 +853,9 @@ class PainelConfiguracoesDebug:
             "IRIS_BETA": IRIS_BETA,
             "ZONA_MORTA_MOUSE": ZONA_MORTA_MOUSE,
             "FILTER_MIN_CUTOFF": FILTER_MIN_CUTOFF,
-            "FILTER_BETA": FILTER_BETA
+            "FILTER_BETA": FILTER_BETA,
+            "DWELL_TEMPO_S": DWELL_TEMPO_S,
+            "DWELL_RAIO_PX": DWELL_RAIO_PX
         }
 
         frame_tele = tk.Frame(self.root, bg="#27272A", bd=1, relief="solid", padx=8, pady=4)
@@ -617,7 +871,7 @@ class PainelConfiguracoesDebug:
         frame_top_ctrl = ttk.Frame(self.root)
         frame_top_ctrl.pack(fill="x", padx=10, pady=1)
 
-        ttk.Label(frame_top_ctrl, text="Modo (G):", style="Header.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Label(frame_top_ctrl, text="Modo (G/F10):", style="Header.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.var_modo = tk.StringVar(value=MODO_RASTREAMENTO)
         for i, m in enumerate(MODOS_DISPONIVEIS):
             rb = tk.Radiobutton(
@@ -661,9 +915,16 @@ class PainelConfiguracoesDebug:
         ).pack(side="left", padx=(0, 2))
 
         tk.Checkbutton(
-            frame_checks, text="Mouse(M)", variable=self.var_mouse, takefocus=0, font=("Segoe UI", 8),
+            frame_checks, text="Mouse(M/F8)", variable=self.var_mouse, takefocus=0, font=("Segoe UI", 8),
             bg="#18181B", fg="#4ADE80", selectcolor="#27272A", activebackground="#18181B",
             command=self._ao_alternar_mouse_gui
+        ).pack(side="left", padx=(0, 2))
+
+        self.var_dwell = tk.BooleanVar(value=dwell_click_enabled)
+        tk.Checkbutton(
+            frame_checks, text="Dwell(K/F9)", variable=self.var_dwell, takefocus=0, font=("Segoe UI", 8),
+            bg="#18181B", fg="#F59E0B", selectcolor="#27272A", activebackground="#18181B",
+            command=self._ao_alternar_dwell_gui
         ).pack(side="left")
 
         frame_botoes = tk.Frame(self.root, bg="#18181B")
@@ -763,6 +1024,10 @@ class PainelConfiguracoesDebug:
         self._criar_slider_jogo(frame_sliders, "FILTER_MIN_CUTOFF", "Filtro Cabeça MinCutoff", 0.0005, 0.2500, 0.0005, "{:.4f}")
         self._criar_slider_jogo(frame_sliders, "FILTER_BETA", "Filtro Cabeça Beta", 0.001, 0.300, 0.001, "{:.3f}")
 
+        self._adicionar_secao(frame_sliders, "CLIQUE POR PERMANÊNCIA (DWELL)")
+        self._criar_slider_jogo(frame_sliders, "DWELL_TEMPO_S", "Tempo p/ Clicar (s)", 0.4, 3.0, 0.1, "{:.1f}")
+        self._criar_slider_jogo(frame_sliders, "DWELL_RAIO_PX", "Raio de Tolerância (px)", 15, 120, 5, "{:.0f}", is_int=True)
+
     def _ao_rolar_mouse(self, event):
         try:
             self.canvas_sliders.yview_scroll(int(-1 * (event.delta / 120)), "units")
@@ -845,7 +1110,7 @@ class PainelConfiguracoesDebug:
             self.enfileirar_tecla(13)
         elif event.char and len(event.char) == 1:
             codigo = ord(event.char.lower())
-            if codigo in (KEY_SAIR, KEY_CALIBRAR, KEY_PRE_CALIB_9P, KEY_TOGGLE_MOUSE, KEY_NOVO_TESTE, KEY_TROCAR_MODO, KEY_PAINEL_DEBUG, KEY_REINICIAR):
+            if codigo in TECLAS_ATALHO:
                 self.enfileirar_tecla(codigo)
 
     def obter_tecla_pendente(self):
@@ -915,14 +1180,15 @@ class PainelConfiguracoesDebug:
         self.sliders[chave] = (var_scale, var_entry, fmt, is_int, scale, val_min, val_max)
 
     def _ao_mudar_modo_gui(self):
-        global MODO_RASTREAMENTO
-        MODO_RASTREAMENTO = self.var_modo.get()
-        resetar_filtros()
+        definir_modo(self.var_modo.get())   # o checkbox/rádio é ressincronizado a cada quadro
         self.root.focus_set()
 
     def _ao_alternar_mouse_gui(self):
-        global mouse_control_enabled
-        mouse_control_enabled = self.var_mouse.get()
+        alternar_controle_mouse()
+        self.root.focus_set()
+
+    def _ao_alternar_dwell_gui(self):
+        alternar_dwell()
         self.root.focus_set()
 
     def _ao_alternar_calib_9p_gui(self):
@@ -969,11 +1235,18 @@ class PainelConfiguracoesDebug:
         global INVERTER_IRIS_X, INVERTER_IRIS_Y, ZONA_MORTA_MOUSE
         global FILTER_MIN_CUTOFF, FILTER_BETA
         global MODO_RASTREAMENTO, mouse_control_enabled, usar_calibracao_9p
+        global DWELL_TEMPO_S, DWELL_RAIO_PX
 
         if self.var_modo.get() != MODO_RASTREAMENTO:
             self.var_modo.set(MODO_RASTREAMENTO)
         if self.var_mouse.get() != mouse_control_enabled:
             self.var_mouse.set(mouse_control_enabled)
+        if self.var_dwell.get() != dwell_click_enabled:
+            self.var_dwell.set(dwell_click_enabled)
+
+        DWELL_TEMPO_S = float(self.sliders["DWELL_TEMPO_S"][0].get())
+        DWELL_RAIO_PX = float(self.sliders["DWELL_RAIO_PX"][0].get())
+
         if self.var_calib_9p.get() != usar_calibracao_9p:
             self.var_calib_9p.set(usar_calibracao_9p)
 
@@ -1014,7 +1287,8 @@ class PainelConfiguracoesDebug:
         INVERTER_IRIS_Y = bool(self.var_inv_y.get())
 
         if self.visivel:
-            tag_cal = "Calibrado" if usar_calibracao_9p else "1P-Analítico"
+            tag_cal = ("Calibrado" if usar_calibracao_9p and MODO_RASTREAMENTO != "CABECA"
+                       else "1P-Analítico")
             self.lbl_tele_head.configure(
                 text=f"Cabeça ({PESO_HIBRIDO_CABECA*100:3.0f}%): {head_ef_y:+5.1f}° / {head_ef_p:+5.1f}°  (Puro: {head_y:+5.1f}°/{head_p:+5.1f}°)"
             )
@@ -1035,6 +1309,23 @@ options = FaceLandmarkerOptions(
     num_faces=1
 )
 
+_pnp_anterior = None
+
+
+def resetar_pnp():
+    global _pnp_anterior
+    _pnp_anterior = None
+
+
+def matrizes_camera(w, h):
+    """K e distorção: da calibração (calibrar_camera.py) quando existir para esta resolução;
+    senão, o chute original f = largura e sem distorção."""
+    if INTRINSECOS is not None and INFO_CAMERA is not None and (INFO_CAMERA.largura, INFO_CAMERA.altura) == (w, h):
+        return INTRINSECOS.K, INTRINSECOS.dist
+    K = np.array([[w, 0, w / 2], [0, w, h / 2], [0, 0, 1]], dtype=np.float64)
+    return K, np.zeros((4, 1), dtype=np.float64)
+
+
 def calcular_angulos_solvepnp(face_landmarks, w, h):
     face_2d = np.array([
         [face_landmarks[1].x * w, face_landmarks[1].y * h],      
@@ -1054,15 +1345,23 @@ def calcular_angulos_solvepnp(face_landmarks, w, h):
         [150.0, 150.0, -125.0]       
     ], dtype=np.float64)
 
-    focal_length = 1 * w
-    cam_matrix = np.array([
-        [focal_length, 0, w / 2],
-        [0, focal_length, h / 2],
-        [0, 0, 1]
-    ], dtype=np.float64)
+    global _pnp_anterior
+    cam_matrix, dist_matrix = matrizes_camera(w, h)
 
-    dist_matrix = np.zeros((4, 1), dtype=np.float64)
-    success, rvec, tvec = cv2.solvePnP(face_3d, face_2d, cam_matrix, dist_matrix)
+    # Parte da pose do quadro anterior: menos "pulos" entre soluções ambíguas do PnP.
+    # Se a solução trocar de ramo (sinal de tz), descarta e resolve do zero.
+    rvec = tvec = None
+    if _pnp_anterior is not None:
+        ok, rvec, tvec = cv2.solvePnP(
+            face_3d, face_2d, cam_matrix, dist_matrix,
+            _pnp_anterior[0].copy(), _pnp_anterior[1].copy(),
+            useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE
+        )
+        if not ok or np.sign(tvec[2, 0]) != np.sign(_pnp_anterior[1][2, 0]):
+            rvec = tvec = None
+    if rvec is None:
+        ok, rvec, tvec = cv2.solvePnP(face_3d, face_2d, cam_matrix, dist_matrix)
+    _pnp_anterior = (rvec.copy(), tvec.copy())
 
     rmat, _ = cv2.Rodrigues(rvec)
     angulos, _, _, _, _, _ = cv2.RQDecomp3x3(rmat)
@@ -1160,6 +1459,87 @@ def calcular_deslocamento_iris(face_landmarks, w, h):
         media_dy = -media_dy
 
     return media_dx, media_dy, pontos_iris_2d, cantos_2d, todos_pts_debug
+
+
+# Landmarks do MediaPipe para EAR (p1..p6) e para o diâmetro horizontal da íris
+_EAR_OLHOS = ((33, 160, 158, 133, 153, 144), (362, 385, 387, 263, 373, 380))
+_IRIS_DIAMETRO_H = ((469, 471), (474, 476))
+
+
+def medir_olhos(face_landmarks, w, h):
+    """Devolve (EAR médio, diâmetro horizontal médio da íris em px).
+    EAR = (|p2-p6| + |p3-p5|) / (2|p1-p4|): ~0,25-0,35 aberto, cai bem perto de 0 numa piscada."""
+    def pt(i):
+        return np.array([face_landmarks[i].x * w, face_landmarks[i].y * h])
+
+    ears = []
+    for p1, p2, p3, p4, p5, p6 in _EAR_OLHOS:
+        larg = np.linalg.norm(pt(p1) - pt(p4))
+        if larg > 1e-6:
+            ears.append((np.linalg.norm(pt(p2) - pt(p6)) + np.linalg.norm(pt(p3) - pt(p5))) / (2.0 * larg))
+    diams = [np.linalg.norm(pt(a) - pt(b)) for a, b in _IRIS_DIAMETRO_H]
+    return (float(np.mean(ears)) if ears else 0.0), float(np.mean(diams))
+
+
+class DetectorPiscada:
+    """Piscada por EAR relativo à linha de base da própria pessoa (aprendida sozinha).
+
+    - Linha de base: percentil 75 do EAR nos últimos segundos com olho aberto.
+    - Histerese: fecha abaixo de FATOR_FECHAR, reabre acima de FATOR_ABRIR.
+    - Após reabrir, continua "piscando" por PISCADA_ESPERA_S (íris ainda instável).
+    - Se ficar "fechado" mais que PISCADA_MAX_S, não é piscada (ex.: olhar para baixo
+      estreita o olho): libera, para não congelar a íris na linha de baixo da calibração.
+    """
+
+    def __init__(self):
+        self.historico = deque(maxlen=150)
+        self.resetar()
+
+    def resetar(self):
+        self.fechado = False
+        self.t_fechou = 0.0
+        self.t_reabriu = -1e9
+        self.ignorar_ate_abrir = False
+
+    def linha_base(self):
+        if len(self.historico) < 15:
+            return None
+        return float(np.percentile(self.historico, 75))
+
+    def atualizar(self, ear, agora):
+        """Devolve True enquanto a íris NÃO deve ser usada."""
+        base = self.linha_base()
+        if base is None:
+            self.historico.append(ear)
+            return False
+
+        lim_fechar = PISCADA_FATOR_FECHAR * base
+        lim_abrir = PISCADA_FATOR_ABRIR * base
+
+        if self.ignorar_ate_abrir:
+            # Olho semicerrado prolongado: trata como aberto até reabrir de verdade
+            if ear > lim_abrir:
+                self.ignorar_ate_abrir = False
+            return False
+
+        if not self.fechado and ear < lim_fechar:
+            self.fechado = True
+            self.t_fechou = agora
+        elif self.fechado and ear > lim_abrir:
+            self.fechado = False
+            self.t_reabriu = agora
+        elif self.fechado and agora - self.t_fechou > PISCADA_MAX_S:
+            self.fechado = False
+            self.ignorar_ate_abrir = True
+            return False
+
+        if not self.fechado and ear > lim_fechar:
+            self.historico.append(ear)
+
+        return self.fechado or (agora - self.t_reabriu) < PISCADA_ESPERA_S
+
+
+detector_piscada = DetectorPiscada()
 
 
 def corrigir_nao_linearidade_olhar(dx_centrado, dy_centrado, head_yaw_cal, head_pitch_cal):
@@ -1366,12 +1746,21 @@ def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, 
             offset_x = 440
 
         cv2.putText(tela, msg_status, (CENTER_X - offset_x, CENTER_Y + 70), cv2.FONT_HERSHEY_SIMPLEX, 0.85, cor_status, 2)
-        cv2.putText(tela, "Atalhos: 'G' Modo | 'D' Sliders | 'P' 17 Pts | 'R' Reiniciar Tudo | 'Q' Sair",
-                    (CENTER_X - 430, CENTER_Y + 115), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (80, 80, 80), 2)
+        txt_atalhos = "Atalhos: 'G'/F10 Modo | 'M'/F8 Mouse | 'K'/F9 Dwell | 'D' Sliders | 'P' 17 Pts | 'R' Reiniciar | 'Q' ou Ctrl+Shift+Q Sair"
+        (larg_atalhos, _), _ = cv2.getTextSize(txt_atalhos, cv2.FONT_HERSHEY_SIMPLEX, 0.68, 2)
+        cv2.putText(tela, txt_atalhos, (CENTER_X - larg_atalhos // 2, CENTER_Y + 115),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.68, (80, 80, 80), 2)
 
         if not rosto_detectado:
             cv2.putText(tela, "AVISO: Nenhum rosto detectado pela camera!", (CENTER_X - 310, CENTER_Y + 165),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 0, 200), 2)
+
+        # Dados detectados automaticamente — conferir antes de calibrar (ex.: em outro PC/projetor)
+        for i, linha in enumerate(linhas_info_hardware()):
+            cor = (0, 0, 190) if linha.startswith("!") else (110, 110, 110)
+            (lw, _), _ = cv2.getTextSize(linha, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+            cv2.putText(tela, linha, (CENTER_X - lw // 2, CENTER_Y + 230 + i * 28),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, cor, 1, cv2.LINE_AA)
 
         cv2.circle(tela, (CENTER_X, CENTER_Y), 22, (0, 0, 255), -1)
         cv2.circle(tela, (CENTER_X, CENTER_Y), 6, (255, 255, 255), -1)
@@ -1426,7 +1815,15 @@ def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, 
         if rosto_detectado:
             cv2.line(tela, (alvo_x, alvo_y), (est_x, est_y), (150, 150, 150), 2)
 
-    if rosto_detectado:
+    # Ponto azul (posição estimada do olhar): oculto ANTES da calibração (nenhuma calibração
+    # feita ainda) e DURANTE a calibração de 17 pontos, para não induzir o usuário a "perseguir"
+    # o cursor em vez de olhar para o alvo. Volta a aparecer depois de calibrado (menu/validação).
+    mostrar_ponto_estimado = (
+        rosto_detectado
+        and ja_calibrado
+        and estado != ESTADO_PRE_CALIBRACAO_9P
+    )
+    if mostrar_ponto_estimado:
         cv2.circle(tela, (est_x, est_y), 8, (255, 0, 0), -1)
         cv2.circle(tela, (est_x, est_y), 14, (255, 0, 0), 2)
         cv2.putText(tela, f"({est_x}, {est_y})", (est_x + 18, est_y + 5),
@@ -1436,6 +1833,71 @@ def renderizar_tela_avaliacao(estado, idx_ponto, tempo_decorrido, pos_estimada, 
 
 
 # ─── PROGRAMA PRINCIPAL ──────────────────────────────────────────────────
+
+# Câmera aberta ANTES das janelas: a negociação leva alguns segundos e travaria a GUI
+cap, INFO_CAMERA = hardware_auto.abrir_camera(
+    CAMERA_URL, CAMERA_RESOLUCOES, CAMERA_FPS_DESEJADO, CAMERA_FPS_MINIMO,
+    travar_exposicao=CAMERA_TRAVAR_EXPOSICAO
+)
+if cap is None:
+    print(f"\n[ERRO] Não foi possível conectar à câmera em: {CAMERA_URL}")
+    raise SystemExit(1)
+
+INTRINSECOS = hardware_auto.carregar_intrinsecos(ARQUIVO_INTRINSECOS, INFO_CAMERA.largura, INFO_CAMERA.altura)
+print(f"[Câmera] {INFO_CAMERA.resumo()}")
+print(f"[Intrínsecos] {INTRINSECOS.resumo(INFO_CAMERA.largura)}")
+if CAMERA_ACIMA_MM == 30.0:
+    print("[Lembrete] CAMERA_ACIMA_MM está no valor padrão (30 mm). Meça no seu setup — "
+          "não dá para detectar automaticamente.")
+
+# Escala mm/unidade do modelo 3D estimada pela íris da própria pessoa.
+# O valor EM USO só muda fora da calibração e fica congelado ao calibrar ('C' ou 'P'):
+# o calibrador aprende em mm, então a escala precisa ser a mesma na calibração e no uso.
+estimador_escala = EstimadorEscalaIris(janela=900)   # ~30 s de amostras a 30 fps
+escala_mm_em_uso = MM_POR_UNIDADE_PADRAO
+escala_confiavel = False
+escala_congelada = False
+
+
+def congelar_escala():
+    global escala_mm_em_uso, escala_confiavel, escala_congelada
+    escala_mm_em_uso, escala_confiavel = estimador_escala.valor()
+    escala_congelada = True
+    origem = "íris" if escala_confiavel else "padrão (poucas amostras da íris ainda)"
+    print(f"[Escala] {escala_mm_em_uso:.4f} mm/unidade congelada ({origem}).")
+
+
+def linhas_info_hardware():
+    linhas = [
+        f"Tela: {INFO_TELA.resumo()}",
+        f"Camera: {INFO_CAMERA.resumo()}",
+        f"Intrinsecos: {INTRINSECOS.resumo(INFO_CAMERA.largura)}",
+        f"Escala: {escala_mm_em_uso:.3f} mm/un ({'iris' if escala_confiavel else 'padrao'}"
+        f"{', congelada' if escala_congelada else ''}) | Distancia: "
+        + (f"{distancia_mm / 10:.0f} cm" if np.isfinite(distancia_mm) else "--")
+        + f" | Camera acima da tela: {CAMERA_ACIMA_MM:.0f} mm (manual)",
+    ]
+    if not INFO_TELA.fonte.startswith(("EDID", "manual")):
+        linhas.append("! Tamanho da tela NAO veio do EDID: preencha TELA_LARGURA_MM_MANUAL / TELA_ALTURA_MM_MANUAL")
+    if INTRINSECOS.fonte.startswith("estimado"):
+        linhas.append("! Camera sem calibracao de intrinsecos: rode calibrar_camera.py para distancia/angulos reais")
+    # cv2.putText só desenha ASCII: remove acentos e símbolos
+    return [unicodedata.normalize("NFKD", l.replace("°", " graus")).encode("ascii", "ignore").decode()
+            for l in linhas]
+
+
+def obter_metadados_sessao():
+    return hardware_auto.metadados_dict(
+        INFO_TELA, INFO_CAMERA, INTRINSECOS,
+        camera_acima_mm=CAMERA_ACIMA_MM,
+        escala_mm_por_unidade=escala_mm_em_uso,
+        escala_fonte="iris" if escala_confiavel else "padrao",
+        modo_rastreamento=MODO_RASTREAMENTO,
+        calibracao_17p=usar_calibracao_9p,
+        modo_dpi=MODO_DPI,
+        data=datetime.now().isoformat(timespec="seconds"),
+    )
+
 
 NOME_JANELA_CALIB = "Tela de Calibracao e Precisao"
 NOME_JANELA_CAM = "TCC Hybrid Gaze Tracker (Mix Cabeca + Olhos)"
@@ -1462,6 +1924,7 @@ def reiniciar_sistema_completo():
     global fotos_validacao_buffer, erros_ponto_atual_buffer, fotos_calibracao_buffer
     global fotos_validacao_limpa_buffer, fotos_calibracao_limpa_buffer
     global pasta_teste_atual, caminho_csv_atual, timestamp_sessao
+    global escala_congelada
 
     mouse_control_enabled = False
     contagem_ativa = False
@@ -1494,25 +1957,450 @@ def reiniciar_sistema_completo():
     screen_x, screen_y = CENTER_X, CENTER_Y
 
     resetar_filtros()
+    dwell.resetar()
+    resetar_pnp()
+    detector_piscada.resetar()
+    escala_congelada = False
     estado_atual = ESTADO_CALIBRACAO_INICIAL
 
-    cv2.namedWindow(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN)
-    cv2.setWindowProperty(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    abrir_janela_calibracao()
     posicionar_janelas_flutuantes("ESQUERDA", NOME_JANELA_CAM, painel_debug)
     lado_janela_atual = "ESQUERDA"
     manter_janelas_sobre_calibracao(NOME_JANELA_CALIB, NOME_JANELA_CAM, painel_debug)
     print("\n[REINICIADO (R)] Sistema zerado e retornado para a tela inicial de calibração!")
 
 
-if isinstance(CAMERA_URL, int):
-    cap = cv2.VideoCapture(CAMERA_URL, cv2.CAP_DSHOW)
-else:
-    cap = cv2.VideoCapture(CAMERA_URL)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+# ─── JANELAS, DIÁLOGOS E TRANSIÇÕES DE ESTADO ────────────────────────────
 
-if not cap.isOpened():
-    print(f"\n[ERRO] Não foi possível conectar à câmera em: {CAMERA_URL}")
-    exit()
+def abrir_janela_calibracao():
+    """(Re)cria a janela de calibração em tela cheia. Necessário após cv2.destroyWindow,
+    pois um cv2.imshow numa janela destruída recria a janela SEM tela cheia."""
+    cv2.namedWindow(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN)
+    cv2.setWindowProperty(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+
+def fechar_janela_calibracao():
+    try:
+        cv2.destroyWindow(NOME_JANELA_CALIB)
+    except Exception:
+        pass
+
+
+def descartar_teclas_pendentes():
+    """Evita que teclas apertadas enquanto um diálogo modal estava aberto
+    sejam processadas como atalhos assim que ele fecha."""
+    painel_debug.fila_teclas.clear()
+    if atalhos_globais is not None:
+        atalhos_globais.limpar()
+    if _user32 is not None:
+        for vk in list(_MAPA_VK_ATALHOS) + [vk_g for _, vk_g in _MAPA_VK_GLOBAIS]:
+            _user32.GetAsyncKeyState(vk)
+        for vk in _estado_vk_anterior:
+            _estado_vk_anterior[vk] = False
+    cv2.waitKey(1)
+
+
+def perguntar_opcoes(titulo, mensagem, opcoes, padrao):
+    """Diálogo modal com N botões. opcoes = [(chave, rotulo, cor_hex), ...].
+    Retorna a chave escolhida (ou 'padrao' se a janela for fechada no X)."""
+    resultado = {"escolha": padrao}
+
+    dlg = tk.Toplevel(painel_debug.root)
+    dlg.title(titulo)
+    dlg.configure(bg="#18181B")
+    dlg.resizable(False, False)
+    dlg.attributes("-topmost", True)
+
+    tk.Label(
+        dlg, text=mensagem, bg="#18181B", fg="#E4E4E7", font=("Segoe UI", 10),
+        justify="left", wraplength=480
+    ).pack(padx=20, pady=(18, 12), anchor="w")
+
+    frame_btn = tk.Frame(dlg, bg="#18181B")
+    frame_btn.pack(fill="x", padx=16, pady=(0, 16))
+
+    def escolher(chave):
+        resultado["escolha"] = chave
+        dlg.destroy()
+
+    for chave, rotulo, cor in opcoes:
+        tk.Button(
+            frame_btn, text=rotulo, bg=cor, fg="white", activebackground=cor, activeforeground="white",
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=7, takefocus=0,
+            command=lambda c=chave: escolher(c)
+        ).pack(side="left", expand=True, fill="x", padx=4)
+
+    dlg.protocol("WM_DELETE_WINDOW", lambda: escolher(padrao))
+    dlg.update_idletasks()
+    larg, alt = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+    dlg.geometry(f"+{(MONITOR_WIDTH - larg) // 2}+{(MONITOR_HEIGHT - alt) // 2}")
+    dlg.lift()
+    dlg.focus_force()
+    try:
+        dlg.grab_set()
+    except tk.TclError:
+        pass
+
+    painel_debug.root.wait_window(dlg)
+    descartar_teclas_pendentes()
+    return resultado["escolha"]
+
+
+def iniciar_validacao():
+    global pasta_teste_atual, caminho_csv_atual, timestamp_sessao
+    global indice_ponto_atual, contagem_ativa, amostras_coletadas
+    global fotos_validacao_buffer, fotos_validacao_limpa_buffer
+    global erros_ponto_atual_buffer, erros_medios_sessao
+    global erros_graus_sessao, erros_graus_ponto_buffer
+    global estado_atual, lado_janela_atual, mouse_control_enabled
+
+    if not pasta_teste_atual:
+        pasta_teste_atual, caminho_csv_atual, timestamp_sessao = criar_pasta_teste(PASTA_SAIDA, MODO_RASTREAMENTO)
+
+    mouse_control_enabled = False
+    indice_ponto_atual = 0
+    contagem_ativa = False
+    amostras_coletadas = 0
+    fotos_validacao_buffer = []
+    fotos_validacao_limpa_buffer = []
+    erros_ponto_atual_buffer = []
+    erros_medios_sessao = []
+    erros_graus_sessao = []
+    erros_graus_ponto_buffer = []
+    estado_atual = ESTADO_GRADE_3X3
+    lado_janela_atual = None
+    print(f"\n[NOVO TESTE ({len(PONTOS_TESTE)} PONTOS) - {MODO_RASTREAMENTO} | Calib17P: {usar_calibracao_9p}] Pasta: {pasta_teste_atual}")
+    print("Validação aberta. Olhe para o Ponto 1 e pressione ENTER para iniciar a captura.")
+
+
+def entrar_modo_operacao_mouse():
+    """Fecha a tela de calibração e entrega o cursor ao rastreador (com dwell)."""
+    global estado_atual, mouse_control_enabled, contagem_ativa, lado_janela_atual
+
+    contagem_ativa = False
+    estado_atual = ESTADO_OPERACAO_NORMAL
+    mouse_control_enabled = True
+    dwell.resetar()
+    fechar_janela_calibracao()
+    posicionar_janelas_flutuantes("ESQUERDA", NOME_JANELA_CAM, painel_debug)
+    lado_janela_atual = "ESQUERDA"
+
+    status_dwell = (f"LIGADO ({DWELL_TEMPO_S:.1f}s parado = clique)" if dwell_click_enabled else "DESLIGADO")
+    print("\n[MODO MOUSE] Controle do cursor pelo olhar ATIVO.")
+    print(f"  Clique por dwell: {status_dwell}")
+    print("  F8 = liga/desliga mouse | F9 = liga/desliga dwell | F10 = modo | Ctrl+Shift+Q = fechar")
+    print("  (atalhos globais: funcionam com qualquer janela em foco)")
+    print("  T = voltar à tela de calibração/teste")
+
+
+# ─── CLIQUE POR PERMANÊNCIA (DWELL) ──────────────────────────────────────
+
+class CliqueDwell:
+    """Dispara um clique quando o cursor permanece DWELL_TEMPO_S segundos dentro de
+    um raio DWELL_RAIO_PX em torno do ponto onde parou. Após clicar, só rearma quando
+    o cursor sair do raio (evita cliques repetidos olhando para o mesmo lugar)."""
+
+    def __init__(self):
+        self.resetar()
+
+    def resetar(self):
+        self.ancora = None
+        self.t_inicio = 0.0
+        self.armado = True
+        self.progresso = 0.0
+
+    def atualizar(self, x, y, agora):
+        if self.ancora is None or math.hypot(x - self.ancora[0], y - self.ancora[1]) > DWELL_RAIO_PX:
+            self.ancora = (x, y)
+            self.t_inicio = agora
+            self.armado = True
+            self.progresso = 0.0
+            return False
+
+        if not self.armado:
+            self.progresso = 0.0
+            return False
+
+        self.progresso = min(1.0, (agora - self.t_inicio) / max(0.05, DWELL_TEMPO_S))
+        if self.progresso >= 1.0:
+            self.armado = False
+            self.progresso = 0.0
+            return True
+        return False
+
+
+def _tornar_click_through(janela_tk):
+    """Win32: janela transparente a cliques, sem foco e fora da barra de tarefas."""
+    if _user32 is None:
+        return False
+    try:
+        janela_tk.update_idletasks()
+        hwnd = _user32.GetParent(janela_tk.winfo_id()) or janela_tk.winfo_id()
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_NOACTIVATE = 0x08000000
+        estilo = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        _user32.SetWindowLongW(
+            hwnd, GWL_EXSTYLE,
+            estilo | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        )
+        return True
+    except Exception:
+        return False
+
+
+class IndicadorDwell:
+    """Anel de progresso que acompanha o cursor (janela transparente e 'click-through').
+    A janela fica sempre mapeada; para 'esconder' apenas os desenhos são ocultados,
+    evitando que um deiconify roube o foco do programa que o usuário está usando."""
+
+    TAM = 72
+    COR_CHAVE = "#FE00FE"   # cor tratada como transparente pelo Windows
+
+    def __init__(self, master):
+        self.disponivel = False
+        self.desenho_visivel = False
+        self.t_flash = 0.0
+        try:
+            self.win = tk.Toplevel(master)
+            self.win.overrideredirect(True)
+            self.win.attributes("-topmost", True)
+            self.win.configure(bg=self.COR_CHAVE)
+            self.win.attributes("-transparentcolor", self.COR_CHAVE)
+
+            self.canvas = tk.Canvas(
+                self.win, width=self.TAM, height=self.TAM,
+                bg=self.COR_CHAVE, highlightthickness=0, bd=0
+            )
+            self.canvas.pack()
+            m = 6
+            self.trilha = self.canvas.create_oval(
+                m, m, self.TAM - m, self.TAM - m, outline="#52525B", width=3, state="hidden"
+            )
+            self.arco = self.canvas.create_arc(
+                m, m, self.TAM - m, self.TAM - m, start=90, extent=0,
+                style="arc", outline="#22C55E", width=6, state="hidden"
+            )
+            self.win.geometry(f"{self.TAM}x{self.TAM}+-200+-200")
+            _tornar_click_through(self.win)
+            self.disponivel = True
+        except tk.TclError as e:
+            print(f"Aviso: indicador visual do dwell indisponível ({e}). O clique por dwell continua funcionando.")
+
+    def registrar_clique(self):
+        self.t_flash = time.perf_counter()
+
+    def _mostrar_desenho(self, mostrar):
+        if mostrar != self.desenho_visivel:
+            estado = "normal" if mostrar else "hidden"
+            self.canvas.itemconfigure(self.trilha, state=estado)
+            self.canvas.itemconfigure(self.arco, state=estado)
+            self.desenho_visivel = mostrar
+
+    def atualizar(self, ativo, x, y, progresso):
+        if not self.disponivel:
+            return
+        em_flash = (time.perf_counter() - self.t_flash) < DWELL_FLASH_S
+
+        if not ativo or (progresso < 0.08 and not em_flash):
+            self._mostrar_desenho(False)
+            return
+
+        meio = self.TAM // 2
+        self.win.geometry(f"+{int(x) - meio}+{int(y) - meio}")
+        if em_flash:
+            self.canvas.itemconfigure(self.arco, extent=-359.9, outline="#F59E0B")
+        else:
+            self.canvas.itemconfigure(self.arco, extent=-359.9 * progresso, outline="#22C55E")
+        self._mostrar_desenho(True)
+        self.win.lift()
+
+
+dwell = CliqueDwell()
+indicador_dwell = IndicadorDwell(painel_debug.root)
+
+
+class AvisoFlutuante:
+    """Faixa no topo da tela confirmando a ação (mouse, modo, dwell). Necessária no modo mouse,
+    quando a tela de calibração está fechada e o foco está em outro programa.
+    Fica sempre mapeada, transparente aos cliques; 'esconder' = opacidade 0 (sem roubar foco)."""
+
+    def __init__(self, master):
+        self.disponivel = False
+        self.t_fim = 0.0
+        self.visivel = False
+        try:
+            self.win = tk.Toplevel(master)
+            self.win.overrideredirect(True)
+            self.win.attributes("-alpha", 0.0)
+            self.win.attributes("-topmost", True)
+            self.lbl = tk.Label(self.win, text="", font=("Segoe UI", 18, "bold"),
+                                fg="#FFFFFF", bg="#18181B", padx=26, pady=12)
+            self.lbl.pack()
+            self.win.geometry(f"+{MONITOR_WIDTH // 2}+40")
+            _tornar_click_through(self.win)
+            self.disponivel = True
+        except tk.TclError as e:
+            print(f"Aviso: faixa de avisos na tela indisponível ({e}).")
+
+    def mostrar(self, texto, cor="#22C55E", duracao_s=1.8):
+        if not self.disponivel:
+            return
+        try:
+            self.lbl.configure(text=texto, fg=cor)
+            self.win.update_idletasks()
+            larg = self.win.winfo_reqwidth()
+            self.win.geometry(f"+{(MONITOR_WIDTH - larg) // 2}+40")
+            self.win.attributes("-alpha", 0.92)
+            self.win.lift()
+            self.t_fim = time.perf_counter() + duracao_s
+            self.visivel = True
+        except tk.TclError:
+            pass
+
+    def atualizar(self):
+        if self.visivel and time.perf_counter() > self.t_fim:
+            try:
+                self.win.attributes("-alpha", 0.0)
+            except tk.TclError:
+                pass
+            self.visivel = False
+
+
+aviso_tela = AvisoFlutuante(painel_debug.root)
+
+COR_OK = "#22C55E"
+COR_INFO = "#38BDF8"
+COR_ALERTA = "#F59E0B"
+COR_DESLIGADO = "#A1A1AA"
+
+
+def avisar(texto, cor=COR_INFO):
+    print(f"[AVISO] {texto}")
+    aviso_tela.mostrar(texto, cor)
+
+
+def definir_modo(novo_modo):
+    """Troca o modo de rastreamento SEM descartar a calibração.
+
+    - HIBRIDO: cursor pelo calibrador com prior físico (17 pontos).
+    - OLHOS: polinômio dos 17 pontos, reajustado a cada quadro a partir dos dados crus
+      (os olhos de fato percorreram a tela durante a calibração).
+    - CABECA: mapeamento direto pelo ângulo da cabeça (sliders de sensibilidade) a partir do
+      centro calibrado. A calibração de 17 pontos não descreve a cabeça (ela fica quase parada).
+    - Calibração de 1 ponto: os offsets são os mesmos para os três modos.
+    """
+    global MODO_RASTREAMENTO
+    if novo_modo not in MODOS_DISPONIVEIS:
+        return
+    if contagem_ativa:
+        avisar("Modo bloqueado durante a captura de um ponto", COR_ALERTA)
+        return
+    if novo_modo == MODO_RASTREAMENTO:
+        return
+    MODO_RASTREAMENTO = novo_modo
+    resetar_filtros()
+    dwell.resetar()
+    if usar_calibracao_9p and MODO_RASTREAMENTO == "CABECA":
+        detalhe = " (direto pelo ângulo da cabeça, centro calibrado)"
+    elif usar_calibracao_9p:
+        detalhe = " (calibração 17P mantida)"
+    elif calibracao_realizada:
+        detalhe = " (calibração de centro mantida)"
+    else:
+        detalhe = ""
+    avisar(f"MODO: {MODO_RASTREAMENTO}{detalhe}", COR_INFO)
+
+
+def alternar_modo():
+    idx = (MODOS_DISPONIVEIS.index(MODO_RASTREAMENTO) + 1) % len(MODOS_DISPONIVEIS)
+    definir_modo(MODOS_DISPONIVEIS[idx])
+
+
+def alternar_controle_mouse():
+    """M / F8 / checkbox. No modo mouse: pausa e retoma o cursor.
+    No menu (já calibrado): entra direto no modo mouse (fecha a tela cheia)."""
+    global mouse_control_enabled
+    if estado_atual == ESTADO_PRE_CALIBRACAO_9P or contagem_ativa:
+        avisar("Mouse bloqueado durante a calibração/captura", COR_ALERTA)
+        return
+
+    if estado_atual == ESTADO_OPERACAO_NORMAL:
+        mouse_control_enabled = not mouse_control_enabled
+        dwell.resetar()
+        if mouse_control_enabled:
+            avisar("MOUSE LIGADO" + (" | dwell ativo" if dwell_click_enabled else ""), COR_OK)
+        else:
+            avisar("MOUSE PAUSADO  (F8 para retomar)", COR_DESLIGADO)
+        return
+
+    if estado_atual == ESTADO_GRADE_3X3:
+        avisar("Termine a validação antes (ou R para reiniciar)", COR_ALERTA)
+        return
+
+    if not calibracao_realizada:
+        avisar("Calibre antes: C (centro) ou P (17 pontos)", COR_ALERTA)
+        return
+
+    entrar_modo_operacao_mouse()
+    avisar(f"MOUSE LIGADO | modo {MODO_RASTREAMENTO}" + (" | dwell ativo" if dwell_click_enabled else ""), COR_OK)
+
+
+def alternar_dwell():
+    global dwell_click_enabled
+    dwell_click_enabled = not dwell_click_enabled
+    dwell.resetar()
+    if dwell_click_enabled:
+        avisar(f"CLIQUE POR DWELL LIGADO ({DWELL_TEMPO_S:.1f}s)", COR_OK)
+    else:
+        avisar("CLIQUE POR DWELL DESLIGADO", COR_DESLIGADO)
+
+
+# ─── THREAD DE MOVIMENTO DO CURSOR ───────────────────────────────────────
+
+def thread_movimento_mouse():
+    """Move o cursor em direção a mouse_target com zona morta e suavização.
+    Roda em ~200 Hz para o cursor deslizar entre os frames da câmera (~30 Hz)."""
+    pos_atual = None
+    alvo_ativo = None
+    ultimo_enviado = None
+
+    while running:
+        if not mouse_control_enabled:
+            pos_atual = alvo_ativo = ultimo_enviado = None
+            time.sleep(0.02)
+            continue
+
+        with mouse_lock:
+            alvo = (float(mouse_target[0]), float(mouse_target[1]))
+
+        if pos_atual is None:
+            px, py = pyautogui.position()
+            pos_atual = [float(px), float(py)]
+            alvo_ativo = alvo
+
+        if math.hypot(alvo[0] - alvo_ativo[0], alvo[1] - alvo_ativo[1]) > ZONA_MORTA_MOUSE:
+            alvo_ativo = alvo
+
+        k = max(0.01, min(1.0, SUAVIZACAO_MOUSE))
+        pos_atual[0] += (alvo_ativo[0] - pos_atual[0]) * k
+        pos_atual[1] += (alvo_ativo[1] - pos_atual[1]) * k
+
+        destino = (
+            max(0, min(MONITOR_WIDTH - 1, int(round(pos_atual[0])))),
+            max(0, min(MONITOR_HEIGHT - 1, int(round(pos_atual[1]))))
+        )
+        if destino != ultimo_enviado:
+            try:
+                pyautogui.moveTo(destino[0], destino[1])
+            except Exception:
+                pass
+            ultimo_enviado = destino
+
+        time.sleep(TAXA_ATUALIZACAO_MOUSE)
+
 
 pitch = yaw = roll = 0.0
 iris_x_raw = iris_y_raw = 0.0
@@ -1528,7 +2416,29 @@ amostra_filtrada = None
 ultimo_timestamp_ms = 0
 tempo_anterior = time.perf_counter()
 erros_medios_sessao = []
+erros_graus_sessao = []
+erros_graus_ponto_buffer = []
+pendentes_calib_novo = []
 alinhamento_inicial_feito = False
+olhos_fechados = False
+ear_atual = 0.0
+diametro_iris_px = 0.0
+distancia_mm = float("nan")
+iris_valida_x = iris_valida_y = None
+fps_loop = 0.0
+
+threading.Thread(target=thread_movimento_mouse, name="MovimentoMouse", daemon=True).start()
+
+atalhos_globais = AtalhosGlobais(_MAPA_VK_GLOBAIS)
+_vk_globais_polling = list(atalhos_globais.falharam)
+if _user32 is not None:
+    if atalhos_globais.falharam:
+        nomes = ", ".join(nome_atalho(c) for c in atalhos_globais.falharam)
+        print(f"[Atalhos] {nomes} já usada(s) por outro programa: funcionará por leitura direta "
+              "(a tecla também chega ao programa em foco).")
+    else:
+        print("[Atalhos globais] F8 = mouse | F9 = dwell | F10 = modo | Ctrl+Shift+Q = fechar "
+              "(funcionam com qualquer janela em foco)")
 
 with FaceLandmarker.create_from_options(options) as landmarker:
     while cap.isOpened():
@@ -1550,6 +2460,7 @@ with FaceLandmarker.create_from_options(options) as landmarker:
             break
 
         frame = cv2.flip(frame, 1)
+
         frame_limpo = frame.copy() 
         
         h, w, _ = frame.shape
@@ -1564,6 +2475,11 @@ with FaceLandmarker.create_from_options(options) as landmarker:
 
         result = landmarker.detect_for_video(mp_image, timestamp_ms)
         rosto_detectado = bool(result.face_landmarks)
+        if not rosto_detectado:
+            resetar_pnp()
+            olhos_fechados = False
+
+        fps_loop = (0.9 * fps_loop + 0.1 / dt) if fps_loop > 0 else 1.0 / dt
         
         # Variáveis para a Guia de Banco
         face_w_norm = 0
@@ -1584,6 +2500,18 @@ with FaceLandmarker.create_from_options(options) as landmarker:
 
             pitch, yaw, roll, rvec, tvec, cam_matrix, dist_matrix = calcular_angulos_solvepnp(face_landmarks, w, h)
             iris_x_raw, iris_y_raw, pts_iris, cantos_olhos, pts_cluster_debug = calcular_deslocamento_iris(face_landmarks, w, h)
+
+            # ─── Piscada: durante o fechamento a íris "cai"; segura o último valor válido ───
+            ear_atual, diametro_iris_px = medir_olhos(face_landmarks, w, h)
+            olhos_fechados = detector_piscada.atualizar(ear_atual, tempo_atual)
+            if olhos_fechados and iris_valida_x is not None:
+                iris_x_raw, iris_y_raw = iris_valida_x, iris_valida_y
+            else:
+                iris_valida_x, iris_valida_y = iris_x_raw, iris_y_raw
+                # Escala métrica pela íris (só com olho aberto)
+                estimador_escala.adicionar(diametro_iris_px, matrizes_camera(w, h)[0][0, 0], float(tvec[2, 0]))
+            if not escala_congelada:
+                escala_mm_em_uso, escala_confiavel = estimador_escala.valor()
 
             head_yaw_bruto = yaw - offset_yaw
             head_pitch_bruto = pitch - offset_pitch
@@ -1629,7 +2557,7 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                 yaw_final = head_efetivo_yaw
                 pitch_final = head_efetivo_pitch
 
-            sinais_crus = amostra_de_pose(pitch, yaw, iris_x_raw, iris_y_raw, tvec)
+            sinais_crus = amostra_de_pose(pitch, yaw, iris_x_raw, iris_y_raw, tvec, escala_mm_em_uso)
             amostra_filtrada = AmostraOlhar(
                 head_yaw_filt + offset_yaw,
                 head_pitch_filt + offset_pitch,
@@ -1639,9 +2567,15 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                 filtro_pos_y.filter(sinais_crus.ny),
                 filtro_dist.filter(sinais_crus.z_mm)
             )
+            distancia_mm = amostra_filtrada.z_mm + OLHOS_ATRAS_DO_NARIZ_MM   # olhos -> plano da tela
 
             estim_poly = estim_novo = None
-            if usar_calibracao_9p and calibrador_9p.calibrado:
+            # Modo CABECA NÃO usa o polinômio dos 17 pontos: a calibração pede "cabeça reta, olhe
+            # para a bolinha", então a cabeça varia só ~±2° nela. O polinômio aprende a levar esses
+            # ±2° à tela inteira e, com a cabeça girando ±20°, extrapola (cursor saturado e puxado
+            # na diagonal). Para a cabeça vale o mapeamento direto pelos sliders de sensibilidade,
+            # usando o centro calibrado (offsets).
+            if usar_calibracao_9p and calibrador_9p.calibrado and MODO_RASTREAMENTO != "CABECA":
                 estim_poly = calibrador_9p.prever(
                     head_efetivo_yaw, head_efetivo_pitch,
                     eye_efetivo_yaw, eye_efetivo_pitch,
@@ -1690,30 +2624,40 @@ with FaceLandmarker.create_from_options(options) as landmarker:
             for pt_i in pts_iris:
                 cv2.circle(frame, pt_i, 3, (0, 255, 255), -1)
 
-            cv2.putText(frame, f"Modo: {MODO_RASTREAMENTO} ({PESO_HIBRIDO_CABECA*100:.0f}%C / {PESO_HIBRIDO_OLHOS*100:.0f}%O)", (15, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 200, 0), 2)
-            cv2.putText(frame, f"Final Y/P:  {yaw_final:.1f} / {pitch_final:.1f}", (15, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
-            cv2.putText(frame, f"Cabeca Ef.: {head_efetivo_yaw:.1f} / {head_efetivo_pitch:.1f}", (15, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 180, 100), 2)
-            cv2.putText(frame, f"Olhos  Ef.: {eye_efetivo_yaw:.1f} / {eye_efetivo_pitch:.1f}", (15, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
-            cv2.putText(frame, "Mouse: ATIVADO" if mouse_control_enabled else "Mouse: PAUSADO", (15, 124),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0) if mouse_control_enabled else (0, 0, 255), 2)
-            cv2.putText(frame, f"Cal17P: {'ON' if usar_calibracao_9p else 'OFF'}", (15, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 0), 2)
+            hud_linhas = [
+                (f"Modo: {MODO_RASTREAMENTO} ({PESO_HIBRIDO_CABECA*100:.0f}%C / {PESO_HIBRIDO_OLHOS*100:.0f}%O)", (255, 200, 0)),
+                (f"Final Y/P:  {yaw_final:.1f} / {pitch_final:.1f}", (0, 255, 0)),
+                (f"Cabeca Ef.: {head_efetivo_yaw:.1f} / {head_efetivo_pitch:.1f}", (255, 180, 100)),
+                (f"Olhos  Ef.: {eye_efetivo_yaw:.1f} / {eye_efetivo_pitch:.1f}", (0, 255, 255)),
+                ("Mouse: ATIVADO" if mouse_control_enabled else "Mouse: PAUSADO",
+                 (0, 255, 0) if mouse_control_enabled else (0, 0, 255)),
+                (f"Cal17P: {'ON' if usar_calibracao_9p else 'OFF'}", (255, 255, 0)),
+            ]
+        else:
+            hud_linhas = []
 
         # ─── GUIA DE ALINHAMENTO DO ROSTO (ESTILO BANCO) NA WEBCAM ───────
+        # Critério ORIGINAL: largura do rosto na imagem (não depende do solvePnP nem da focal).
+        # As medidas são normalizadas por uma largura "4:3 equivalente" (altura x 4/3): numa
+        # câmera 640x480 isso é exatamente a largura do quadro, como no script original, e em
+        # 16:9 os limites continuam os mesmos em relação ao rosto.
+        largura_ref = h * 4.0 / 3.0
         centro_frame = (w // 2, h // 2)
-        eixo_x_oval = int(w * 0.28)
+        eixo_x_oval = int(largura_ref * 0.28)
         eixo_y_oval = int(h * 0.42)
 
         if rosto_detectado:
-            is_centered_x = abs(face_cx_norm - 0.5) < 0.08
+            face_w_ref = face_w_norm * w / largura_ref
+            is_centered_x = abs(face_cx_norm - 0.5) * w / largura_ref < 0.08
             is_centered_y = abs(face_cy_norm - 0.5) < 0.12
-            is_right_dist = 0.28 < face_w_norm < 0.45
+            is_right_dist = GUIA_ROSTO_LARGURA_MIN < face_w_ref < GUIA_ROSTO_LARGURA_MAX
 
             if is_centered_x and is_centered_y and is_right_dist:
                 cor_guia = (0, 255, 0)
                 txt_guia = "POSICAO PERFEITA"
             elif not is_right_dist:
                 cor_guia = (0, 165, 255)
-                txt_guia = "APROXIME-SE MAIS" if face_w_norm <= 0.28 else "AFASTE-SE UM POUCO"
+                txt_guia = "APROXIME-SE MAIS" if face_w_ref <= GUIA_ROSTO_LARGURA_MIN else "AFASTE-SE UM POUCO"
             else:
                 cor_guia = (0, 255, 255)
                 txt_guia = "CENTRALIZE O ROSTO"
@@ -1722,11 +2666,13 @@ with FaceLandmarker.create_from_options(options) as landmarker:
             txt_guia = "ROSTO NAO DETECTADO"
 
         cv2.ellipse(frame, centro_frame, (eixo_x_oval, eixo_y_oval), 0, 0, 360, cor_guia, 2, cv2.LINE_AA)
-        (tw, th), _ = cv2.getTextSize(txt_guia, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        esc_txt = max(1.0, w / 640.0)   # textos legíveis em qualquer resolução da câmera
+        (tw, th), _ = cv2.getTextSize(txt_guia, cv2.FONT_HERSHEY_SIMPLEX, 0.6 * esc_txt, max(2, int(2 * esc_txt)))
         tx = (w - tw) // 2
-        ty = h - 20
+        ty = h - int(20 * esc_txt)
         cv2.rectangle(frame, (tx - 5, ty - th - 5), (tx + tw + 5, ty + 5), (0, 0, 0), -1)
-        cv2.putText(frame, txt_guia, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.6, cor_guia, 2, cv2.LINE_AA)
+        cv2.putText(frame, txt_guia, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.6 * esc_txt, cor_guia,
+                    max(2, int(2 * esc_txt)), cv2.LINE_AA)
         # ──────────────────────────────────────────────────────────────────
 
         painel_debug.sincronizar_e_atualizar(
@@ -1740,6 +2686,42 @@ with FaceLandmarker.create_from_options(options) as landmarker:
         if usar_calibracao_9p and len(dados_brutos_9p) == len(PONTOS_3X3):
             atualizar_pesos_polinomio_9p()
 
+        # ─── CLIQUE POR DWELL (somente no modo de operação com mouse) ─────
+        # Sem rosto detectado o dwell é zerado: screen_x/screen_y ficam "congelados"
+        # no último valor e, sem esse reset, gerariam um clique fantasma.
+        dwell_em_uso = (
+            estado_atual == ESTADO_OPERACAO_NORMAL
+            and mouse_control_enabled
+            and dwell_click_enabled
+            and rosto_detectado
+        )
+        if dwell_em_uso:
+            cursor_x, cursor_y = pyautogui.position()
+            if dwell.atualizar(cursor_x, cursor_y, time.perf_counter()):
+                try:
+                    pyautogui.click()
+                    indicador_dwell.registrar_clique()
+                    print(f"[DWELL] Clique em ({cursor_x}, {cursor_y})")
+                except Exception as e:
+                    print(f"[DWELL] Falha ao clicar: {e}")
+            indicador_dwell.atualizar(True, cursor_x, cursor_y, dwell.progresso)
+        else:
+            dwell.resetar()
+            indicador_dwell.atualizar(False, 0, 0, 0.0)
+        aviso_tela.atualizar()
+
+        if rosto_detectado:
+            hud_linhas.append((f"Dwell: {'ON' if dwell_click_enabled else 'OFF'} ({DWELL_TEMPO_S:.1f}s)",
+                               (0, 200, 255) if dwell_click_enabled else (120, 120, 120)))
+            hud_linhas.append((f"Dist: {distancia_mm / 10:.0f} cm | EAR {ear_atual:.2f}"
+                               + (" | PISCANDO" if olhos_fechados else ""),
+                               (0, 0, 255) if olhos_fechados else (220, 220, 220)))
+        hud_linhas.append((f"{w}x{h} | {fps_loop:.0f} FPS (cam {INFO_CAMERA.fps_medido:.0f})",
+                           (0, 0, 255) if fps_loop < 20 else (200, 200, 200)))
+        for i_hud, (txt_hud, cor_hud) in enumerate(hud_linhas):
+            cv2.putText(frame, txt_hud, (int(15 * esc_txt), int((28 + 24 * i_hud) * esc_txt)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.52 * esc_txt, cor_hud, max(2, int(2 * esc_txt)))
+
         if estado_atual == ESTADO_CALIBRACAO_INICIAL:
             tela_calib = renderizar_tela_avaliacao(
                 estado_atual, 0, 0.0, (screen_x, screen_y), rosto_detectado,
@@ -1751,7 +2733,7 @@ with FaceLandmarker.create_from_options(options) as landmarker:
             tempo_decorrido = (time.time() - tempo_inicio_ponto) if contagem_ativa else 0.0
 
             if contagem_ativa:
-                if tempo_decorrido >= TEMPO_DESCARTAR_SACADA and rosto_detectado:
+                if tempo_decorrido >= TEMPO_DESCARTAR_SACADA and rosto_detectado and not olhos_fechados:
                     buffer_frame_pre_calib.append((yaw, pitch, iris_x_raw, iris_y_raw, *tvec.ravel()))
 
                 if tempo_decorrido >= TEMPO_PRE_CALIB_PONTO and len(buffer_frame_pre_calib) == 0 and rosto_detectado:
@@ -1776,12 +2758,9 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                     if indice_ponto_atual < len(PONTOS_3X3):
                         dados_brutos_9p.append(mediana_ponto[:4])
 
-                    calibrador_novo.adicionar(
-                        amostra_de_pose(mediana_ponto[1], mediana_ponto[0], mediana_ponto[2],
-                                        mediana_ponto[3], mediana_ponto[4:7]),
-                        alvo_atual,
-                        grupo=indice_ponto_atual
-                    )
+                    # Guarda a mediana CRUA (tvec em unidades do modelo). A conversão para mm
+                    # acontece no fim, com a escala da íris estimada durante toda a calibração.
+                    pendentes_calib_novo.append((mediana_ponto.copy(), alvo_atual, indice_ponto_atual))
 
                     print(f"[Calibração | Ponto {indice_ponto_atual + 1}/{len(PONTOS_CALIB)} concluído] "
                           f"Amostras válidas: {len(buffer_frame_pre_calib)}")
@@ -1802,8 +2781,18 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                         offset_iris_y = float(centro_postural[3])
 
                         atualizar_pesos_polinomio_9p()
+
+                        congelar_escala()   # escala da íris com ~17 pontos de amostras
+                        calibrador_novo.limpar()
+                        for med, alvo_p, grupo_p in pendentes_calib_novo:
+                            calibrador_novo.adicionar(
+                                amostra_de_pose(med[1], med[0], med[2], med[3], med[4:7], escala_mm_em_uso),
+                                alvo_p, grupo=grupo_p
+                            )
+                        pendentes_calib_novo = []
                         relatorio_calib = calibrador_novo.ajustar()
-                        
+                        usar_calibracao_9p = True   # antes de criar a pasta (sufixo "17p" correto)
+
                         if not pasta_teste_atual:
                             pasta_teste_atual, caminho_csv_atual, timestamp_sessao = criar_pasta_teste(PASTA_SAIDA, MODO_RASTREAMENTO)
                             
@@ -1811,7 +2800,7 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                         caminho_colagem_calib = os.path.join(pasta_teste_atual, f"colagem_calibracao_17p_{timestamp_sessao}.jpg")
                         caminho_colagem_calib_limpa = os.path.join(pasta_teste_atual, f"colagem_calibracao_17p_limpa_{timestamp_sessao}.jpg")
                         
-                        calibrador_novo.salvar_dados(caminho_calib)
+                        calibrador_novo.salvar_dados(caminho_calib, metadados=obter_metadados_sessao())
                         salvar_colagem(fotos_calibracao_buffer, caminho_colagem_calib, MODO_RASTREAMENTO, timestamp_sessao, eh_calibracao=True)
                         salvar_colagem(fotos_calibracao_limpa_buffer, caminho_colagem_calib_limpa, MODO_RASTREAMENTO, timestamp_sessao, eh_calibracao=True)
                         
@@ -1826,7 +2815,34 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                         posicionar_janelas_flutuantes("ESQUERDA", NOME_JANELA_CAM, painel_debug)
                         lado_janela_atual = "ESQUERDA"
                         print("\n[SUCESSO] Calibração de 17 pontos concluída e ativada!")
-                        print(f"Pressione ENTER para iniciar a validação de {len(PONTOS_TESTE)} pontos.")
+
+                        # ─── O QUE FAZER APÓS A CALIBRAÇÃO ───
+                        escolha_pos_calib = perguntar_opcoes(
+                            "Calibração Concluída",
+                            f"Calibração de {len(PONTOS_CALIB)} pontos concluída e salva!\n"
+                            f"Erro estimado (validação cruzada): {relatorio_calib.get('erro_cv_px', float('nan')):.0f} px "
+                            f"≈ {relatorio_calib.get('erro_cv_graus', float('nan')):.2f}° a "
+                            f"{relatorio_calib.get('distancia_mediana_mm', float('nan')) / 10:.0f} cm\n\n"
+                            f"• Controlar o mouse: o cursor passa a seguir o olhar. "
+                            f"Clique por dwell {'LIGADO' if dwell_click_enabled else 'DESLIGADO'} "
+                            f"({DWELL_TEMPO_S:.1f}s parado = clique).\n"
+                            f"  F8 mouse, F9 dwell, F10 modo e Ctrl+Shift+Q fecha, a qualquer momento.\n"
+                            f"• Validar agora: inicia o teste de {len(PONTOS_TESTE)} pontos.\n"
+                            f"• Voltar ao menu: tela inicial (ENTER valida depois).",
+                            [
+                                ("mouse", "Controlar o Mouse", "#16A34A"),
+                                ("validar", f"Validar Agora ({len(PONTOS_TESTE)} Pts)", "#0284C7"),
+                                ("menu", "Voltar ao Menu", "#3F3F46"),
+                            ],
+                            padrao="menu"
+                        )
+
+                        if escolha_pos_calib == "mouse":
+                            entrar_modo_operacao_mouse()
+                        elif escolha_pos_calib == "validar":
+                            iniciar_validacao()
+                        else:
+                            print(f"Pressione ENTER para iniciar a validação de {len(PONTOS_TESTE)} pontos.")
 
             if estado_atual == ESTADO_PRE_CALIBRACAO_9P:
                 tela_calib = renderizar_tela_avaliacao(
@@ -1850,6 +2866,8 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                     erro_y = abs(alvo_y - screen_y)
                     erro_euclidiano = math.hypot(alvo_x - screen_x, alvo_y - screen_y)
                     erros_ponto_atual_buffer.append(erro_euclidiano)
+                    erro_graus = px_para_graus(erro_euclidiano, distancia_mm)
+                    erros_graus_ponto_buffer.append(erro_graus)
 
                     peso_c_csv = PESO_HIBRIDO_CABECA if MODO_RASTREAMENTO == "HIBRIDO" else (1.0 if MODO_RASTREAMENTO == "CABECA" else 0.0)
                     peso_o_csv = PESO_HIBRIDO_OLHOS if MODO_RASTREAMENTO == "HIBRIDO" else (1.0 if MODO_RASTREAMENTO == "OLHOS" else 0.0)
@@ -1877,15 +2895,20 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                                                     amostra_filtrada.iris_x, amostra_filtrada.iris_y,
                                                     amostra_filtrada.nx, amostra_filtrada.ny,
                                                     amostra_filtrada.z_mm)]
-                              if amostra_filtrada is not None else [""] * 7)
+                              if amostra_filtrada is not None else [""] * 7),
+                            f"{distancia_mm:.1f}" if np.isfinite(distancia_mm) else "",
+                            f"{erro_graus:.3f}" if np.isfinite(erro_graus) else "",
+                            int(olhos_fechados)
                         ])
 
                     print(f"[{MODO_RASTREAMENTO} | Ponto {indice_ponto_atual + 1}/{len(PONTOS_TESTE)} - Amostra {amostras_coletadas}/{AMOSTRAS_POR_PONTO}] "
-                          f"Estimado: ({screen_x}, {screen_y}) | Erro: {erro_euclidiano:.1f}px")
+                          f"Estimado: ({screen_x}, {screen_y}) | Erro: {erro_euclidiano:.1f}px ({erro_graus:.2f}°)")
 
                 if tempo_decorrido >= TEMPO_POR_PONTO and amostras_coletadas >= AMOSTRAS_POR_PONTO:
                     erro_medio_pt = float(np.mean(erros_ponto_atual_buffer)) if erros_ponto_atual_buffer else 0.0
                     erros_medios_sessao.append(erro_medio_pt)
+                    graus_pt = [g for g in erros_graus_ponto_buffer if np.isfinite(g)]
+                    erros_graus_sessao.append(float(np.mean(graus_pt)) if graus_pt else float("nan"))
                     
                     miniatura_overlay = preparar_miniatura_colagem(frame, indice_ponto_atual, len(PONTOS_TESTE), (alvo_x, alvo_y), erro_medio_pt, eh_calibracao=False)
                     fotos_validacao_buffer.append(miniatura_overlay)
@@ -1899,13 +2922,16 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                     contagem_ativa = False
                     amostras_coletadas = 0
                     erros_ponto_atual_buffer = []
+                    erros_graus_ponto_buffer = []
 
                     if indice_ponto_atual >= len(PONTOS_TESTE):
                         caminho_colagem = os.path.join(pasta_teste_atual, nome_arquivo_colagem)
                         caminho_colagem_limpa = os.path.join(pasta_teste_atual, nome_arquivo_colagem_limpa)
                         
-                        salvar_colagem(fotos_validacao_buffer, caminho_colagem, MODO_RASTREAMENTO, timestamp_sessao, eh_calibracao=False, lista_erros_medios=erros_medios_sessao)
-                        salvar_colagem(fotos_validacao_limpa_buffer, caminho_colagem_limpa, MODO_RASTREAMENTO, timestamp_sessao, eh_calibracao=False, lista_erros_medios=erros_medios_sessao)
+                        salvar_colagem(fotos_validacao_buffer, caminho_colagem, MODO_RASTREAMENTO, timestamp_sessao, eh_calibracao=False,
+                                       lista_erros_medios=erros_medios_sessao, lista_erros_graus=erros_graus_sessao)
+                        salvar_colagem(fotos_validacao_limpa_buffer, caminho_colagem_limpa, MODO_RASTREAMENTO, timestamp_sessao, eh_calibracao=False,
+                                       lista_erros_medios=erros_medios_sessao, lista_erros_graus=erros_graus_sessao)
                         
                         print(f"\nValidação concluída! Colagens salvas em: {pasta_teste_atual}")
                         resumir_validacao(caminho_csv_atual)
@@ -1913,24 +2939,30 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                         pasta_teste_atual = ""
                         caminho_csv_atual = ""
                         
-                        cv2.destroyWindow(NOME_JANELA_CALIB)
+                        fechar_janela_calibracao()
                         posicionar_janelas_flutuantes("ESQUERDA", NOME_JANELA_CAM, painel_debug)
                         lado_janela_atual = "ESQUERDA"
 
-                        # Nova lógica que não fecha o programa
-                        continuar = messagebox.askyesno(
+                        escolha_pos_teste = perguntar_opcoes(
                             "Teste Concluído",
-                            f"Validação de {len(PONTOS_TESTE)} pontos concluída!\nColagens salvas.\n\nDeseja realizar um NOVO TESTE agora mesmo?\n(A calibração será mantida)\n\nSim = Novo Teste\nNão = Usar Mouse",
-                            parent=painel_debug.root
+                            f"Validação de {len(PONTOS_TESTE)} pontos concluída! Colagens salvas.\n\n"
+                            f"• Controlar o mouse: cursor pelo olhar + clique por dwell "
+                            f"({DWELL_TEMPO_S:.1f}s parado = clique). F8/F9 liga/desliga, Ctrl+Shift+Q fecha.\n"
+                            f"• Novo teste: volta ao menu mantendo a calibração.",
+                            [
+                                ("mouse", "Controlar o Mouse", "#16A34A"),
+                                ("novo", "Novo Teste", "#0284C7"),
+                            ],
+                            padrao="novo"
                         )
 
-                        if continuar:
-                            estado_atual = ESTADO_CALIBRACAO_INICIAL
-                            print("Retornando ao menu inicial mantendo a calibração intacta. Pressione ENTER para testar de novo.")
+                        if escolha_pos_teste == "mouse":
+                            entrar_modo_operacao_mouse()
                         else:
-                            estado_atual = ESTADO_OPERACAO_NORMAL
-                            mouse_control_enabled = True
-                            print("Modo Mouse ativado. O controlo do cursor está ativo.")
+                            estado_atual = ESTADO_CALIBRACAO_INICIAL
+                            abrir_janela_calibracao()
+                            manter_janelas_sobre_calibracao(NOME_JANELA_CALIB, NOME_JANELA_CAM, painel_debug)
+                            print("Retornando ao menu inicial mantendo a calibração intacta. Pressione ENTER para testar de novo.")
 
             if estado_atual == ESTADO_GRADE_3X3:
                 tela_calib = renderizar_tela_avaliacao(
@@ -1963,6 +2995,8 @@ with FaceLandmarker.create_from_options(options) as landmarker:
 
         if key == KEY_SAIR:
             running = False
+            if atalhos_globais is not None:
+                atalhos_globais.parar()
             break
         elif key == KEY_REINICIAR:
             reiniciar_sistema_completo()
@@ -1997,40 +3031,25 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                     pasta_teste_atual = "" 
                     calibrador_novo.limpar()
                     lado_janela_atual = None
+                    mouse_control_enabled = False   # cursor parado durante a calibração
+                    dwell.resetar()
+                    pendentes_calib_novo = []
+                    escala_congelada = False        # volta a acompanhar a íris; congela no fim da calibração
                     estado_atual = ESTADO_PRE_CALIBRACAO_9P
-                    cv2.namedWindow(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN)
-                    cv2.setWindowProperty(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+                    abrir_janela_calibracao()
                     manter_janelas_sobre_calibracao(NOME_JANELA_CALIB, NOME_JANELA_CAM, painel_debug)
                     print(f"\n[CALIBRAÇÃO DE 17 PONTOS INICIADA - {MODO_RASTREAMENTO}]")
                     print("Siga as setas gigantes ao redor do ponto e o boneco na tela, olhe para a bolinha e aperte ENTER.")
                 else:
                     print("Aviso: Rosto não detectado para iniciar a calibração de 17 pontos.")
         elif key == KEY_TROCAR_MODO:
-            if not contagem_ativa:
-                idx_modo = (MODOS_DISPONIVEIS.index(MODO_RASTREAMENTO) + 1) % len(MODOS_DISPONIVEIS)
-                MODO_RASTREAMENTO = MODOS_DISPONIVEIS[idx_modo]
-                usar_calibracao_9p = False
-                resetar_filtros()
-                print(f"Modo de rastreamento alterado para: {MODO_RASTREAMENTO} (Recalibre com 'C' ou 'P')")
+            alternar_modo()
         elif key == KEY_PAINEL_DEBUG:
             painel_debug.alternar_visibilidade()
         elif key in KEYS_ENTER:
             if estado_atual == ESTADO_CALIBRACAO_INICIAL:
                 if calibracao_realizada:
-                    if not pasta_teste_atual:
-                        pasta_teste_atual, caminho_csv_atual, timestamp_sessao = criar_pasta_teste(PASTA_SAIDA, MODO_RASTREAMENTO)
-                    
-                    indice_ponto_atual = 0
-                    contagem_ativa = False
-                    amostras_coletadas = 0
-                    fotos_validacao_buffer = []
-                    fotos_validacao_limpa_buffer = []
-                    erros_ponto_atual_buffer = []
-                    erros_medios_sessao = []
-                    estado_atual = ESTADO_GRADE_3X3
-                    lado_janela_atual = None
-                    print(f"\n[NOVO TESTE ({len(PONTOS_TESTE)} PONTOS) - {MODO_RASTREAMENTO} | Calib17P: {usar_calibracao_9p}] Pasta: {pasta_teste_atual}")
-                    print("Validação aberta. Olhe para o Ponto 1 e pressione ENTER para iniciar a captura.")
+                    iniciar_validacao()
                 else:
                     print("Aviso: Pressione 'C' (1 ponto) ou 'P' (17 pontos) antes de iniciar o teste com ENTER!")
             elif estado_atual == ESTADO_PRE_CALIBRACAO_9P and not contagem_ativa:
@@ -2046,6 +3065,7 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                     contagem_ativa = True
                     amostras_coletadas = 0
                     erros_ponto_atual_buffer = []
+                    erros_graus_ponto_buffer = []
                     tempo_inicio_ponto = time.time()
                     print(f"\nIniciando captura do Ponto {indice_ponto_atual + 1}/{len(PONTOS_TESTE)}...")
                 else:
@@ -2055,14 +3075,16 @@ with FaceLandmarker.create_from_options(options) as landmarker:
                 mouse_control_enabled = False
                 estado_atual = ESTADO_CALIBRACAO_INICIAL
                 pasta_teste_atual = ""
-                cv2.namedWindow(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN)
-                cv2.setWindowProperty(NOME_JANELA_CALIB, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+                dwell.resetar()
+                abrir_janela_calibracao()
                 posicionar_janelas_flutuantes("ESQUERDA", NOME_JANELA_CAM, painel_debug)
                 lado_janela_atual = "ESQUERDA"
                 manter_janelas_sobre_calibracao(NOME_JANELA_CALIB, NOME_JANELA_CAM, painel_debug)
                 print("\nRetornando para a tela de calibração para iniciar um novo teste...")
         elif key == KEY_TOGGLE_MOUSE:
-            mouse_control_enabled = not mouse_control_enabled
+            alternar_controle_mouse()
+        elif key == KEY_TOGGLE_DWELL:
+            alternar_dwell()
 
 cap.release()
 cv2.destroyAllWindows()

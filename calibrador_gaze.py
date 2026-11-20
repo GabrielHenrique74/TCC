@@ -7,14 +7,27 @@ com a cabeça quase parada ainda tem um palpite razoável para a cabeça em movi
 Quando a calibração traz variação real de postura, os dados corrigem esse palpite.
 
 Depende apenas de numpy. Vale para o modo HIBRIDO: o modelo sempre usa cabeça e olhos.
+
+Escala métrica automática: o modelo 3D do solvePnP está em "unidades" arbitrárias
+(450 unidades entre os cantos externos dos olhos). O padrão 0,2 mm/unidade supõe um rosto
+médio (~90 mm). O EstimadorEscalaIris mede a escala da PRÓPRIA pessoa usando o diâmetro
+da íris, que é quase constante entre adultos (~11,7 mm): z_mm = fx · 11,7 / diâmetro_px.
+Comparando esse z com o |tz| do solvePnP obtemos mm/unidade sem régua nem configuração.
+A razão independe da focal (fx aparece nos dois lados), então funciona mesmo sem a
+calibração da câmera; já a distância absoluta em mm depende de fx estar correto.
 """
+from collections import deque
 from dataclasses import dataclass, asdict
 import json
+import math
 
 import numpy as np
 
-# Escala do modelo 3D do solvePnP do script: 450 unidades entre os cantos externos ≈ 90 mm.
-MM_POR_UNIDADE = 0.2
+# Escala padrão do modelo 3D do solvePnP: 450 unidades entre os cantos externos ≈ 90 mm.
+MM_POR_UNIDADE_PADRAO = 0.2
+MM_POR_UNIDADE = MM_POR_UNIDADE_PADRAO      # nome antigo, mantido por compatibilidade
+IRIS_DIAMETRO_MM = 11.7                     # diâmetro horizontal médio da íris humana adulta
+OLHOS_ATRAS_DO_NARIZ_MM = 20.0              # profundidade aprox. da íris atrás da ponta do nariz
 N_FEATURES = 13
 
 
@@ -30,16 +43,59 @@ class AmostraOlhar:
     z_mm: float     # distância aproximada da câmera
 
 
-def amostra_de_pose(pitch, yaw, iris_x, iris_y, tvec):
+def amostra_de_pose(pitch, yaw, iris_x, iris_y, tvec, mm_por_unidade=MM_POR_UNIDADE_PADRAO):
     """Monta a amostra a partir das saídas atuais do script.
 
     O modelo 3D do script faz o solvePnP devolver tz < 0. Por isso usamos as razões
     tx/tz e ty/tz, que não mudam com essa inversão, e o valor absoluto de tz.
+    `mm_por_unidade` deve ser o MESMO na calibração e no uso (o modelo aprende em mm).
     """
     tx, ty, tz = (float(v) for v in np.ravel(tvec)[:3])
     tz = tz if abs(tz) > 1e-9 else 1e-9
     return AmostraOlhar(float(yaw), float(pitch), float(iris_x), float(iris_y),
-                        tx / tz, ty / tz, abs(tz) * MM_POR_UNIDADE)
+                        tx / tz, ty / tz, abs(tz) * float(mm_por_unidade))
+
+
+class EstimadorEscalaIris:
+    """Estima mm por unidade do modelo 3D a partir do diâmetro da íris (por pessoa).
+
+    Use `adicionar` a cada quadro com olhos abertos e `valor()` para ler a mediana.
+    Valores fora de `limites` (rosto muito atípico, íris mal detectada) caem para o padrão.
+    """
+
+    def __init__(self, diametro_iris_mm=IRIS_DIAMETRO_MM, janela=300, minimo=45,
+                 limites=(0.12, 0.32), padrao=MM_POR_UNIDADE_PADRAO):
+        self.diametro_iris_mm = float(diametro_iris_mm)
+        self.amostras = deque(maxlen=int(janela))
+        self.minimo = int(minimo)
+        self.limites = limites
+        self.padrao = float(padrao)
+
+    def limpar(self):
+        self.amostras.clear()
+
+    def distancia_iris_mm(self, diametro_iris_px, fx):
+        """Distância câmera→olhos pela íris (depende de fx correto)."""
+        if diametro_iris_px <= 1e-6:
+            return None
+        return fx * self.diametro_iris_mm / diametro_iris_px
+
+    def adicionar(self, diametro_iris_px, fx, tz_unidades):
+        if diametro_iris_px < 4.0 or abs(tz_unidades) < 1e-6:
+            return
+        z_olhos = self.distancia_iris_mm(diametro_iris_px, fx)
+        z_nariz = z_olhos - OLHOS_ATRAS_DO_NARIZ_MM
+        if z_nariz > 50.0:
+            self.amostras.append(z_nariz / abs(tz_unidades))
+
+    def valor(self):
+        """Devolve (mm_por_unidade, confiavel)."""
+        if len(self.amostras) < self.minimo:
+            return self.padrao, False
+        m = float(np.median(self.amostras))
+        if not (self.limites[0] <= m <= self.limites[1]):
+            return self.padrao, False
+        return m, True
 
 
 def _vetor(a):
@@ -166,13 +222,24 @@ class CalibradorOlhar:
         self.wx = self._ridge(Px, Y[:, 0], pen, wx0)
         self.wy = self._ridge(Py, Y[:, 1], pen, wy0)
         self.calibrado = True
+        erro_cv_px = float(erros[self.lam] * self.W)
         self.relatorio = {
             "amostras": int(len(X)),
             "alvos": int(len(set(grupos.tolist()))),
-            "erro_cv_px": float(erros[self.lam] * self.W),
+            "erro_cv_px": erro_cv_px,
+            "erro_cv_graus": self.px_para_graus(erro_cv_px, float(self.c[6]) + OLHOS_ATRAS_DO_NARIZ_MM),
+            "distancia_mediana_mm": float(self.c[6]) + OLHOS_ATRAS_DO_NARIZ_MM,   # olhos -> tela
             "lambda": float(self.lam),
         }
         return self.relatorio
+
+    def px_para_graus(self, erro_px, distancia_mm):
+        """Converte um erro na tela (px) em ângulo visual (graus): atan(erro_mm / distância).
+        Aproximação usual na literatura; é exata no centro e otimista nas bordas da tela."""
+        if not distancia_mm or distancia_mm <= 0:
+            return float("nan")
+        ppm = 0.5 * (self.ppm_x + self.ppm_y)
+        return math.degrees(math.atan((erro_px / ppm) / distancia_mm))
 
     # ─── Uso ─────────────────────────────────────────────────────────────
     def prever(self, amostra):
@@ -185,9 +252,30 @@ class CalibradorOlhar:
         return int(round(np.clip(x, 0, self.W))), int(round(np.clip(y, 0, self.H)))
 
     # ─── Dados para análise offline ──────────────────────────────────────
-    def salvar_dados(self, caminho):
-        """Salva amostras cruas e alvos para retestar modelos sem recalibrar pessoas."""
+    def salvar_dados(self, caminho, metadados=None):
+        """Salva amostras cruas e alvos para retestar modelos sem recalibrar pessoas.
+        `metadados`: tela, câmera, intrínsecos, escala etc. (tudo o que muda o resultado)."""
         with open(caminho, "w", encoding="utf-8") as f:
             json.dump({"campos": list(asdict(AmostraOlhar(0, 0, 0, 0, 0, 0, 0)).keys()),
                        "X": self._X, "Y": self._Y, "grupos": self._grupos,
-                       "relatorio": self.relatorio}, f)
+                       "relatorio": self.relatorio,
+                       "metadados": metadados or {}}, f, indent=1, default=_json_padrao)
+
+    def carregar_dados(self, caminho):
+        """Recarrega as amostras de um JSON salvo (para retestar o ajuste offline).
+        Devolve os metadados gravados junto."""
+        with open(caminho, encoding="utf-8") as f:
+            d = json.load(f)
+        self.limpar()
+        self._X = [list(map(float, x)) for x in d["X"]]
+        self._Y = [list(map(float, y)) for y in d["Y"]]
+        self._grupos = list(d["grupos"])
+        return d.get("metadados", {})
+
+
+def _json_padrao(obj):
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, (np.floating, np.integer)):
+        return obj.item()
+    return str(obj)
