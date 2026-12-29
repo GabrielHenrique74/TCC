@@ -1,1 +1,0 @@
-Ponto_ID,Amostra_ID,Tempo_Decorrido_s,Modo_Rastreamento,Peso_Cabeca,Peso_Olhos,Alvo_X,Alvo_Y,Estimado_X,Estimado_Y,Erro_X_px,Erro_Y_px,Erro_Euclidiano_px,Yaw_Final,Pitch_Final,Head_Yaw,Head_Pitch,Eye_Yaw,Eye_Pitch,Roll,Arquivo_Foto,Rodada,Poly_X,Poly_Y,Novo_X,Novo_Y,Sinal_Yaw,Sinal_Pitch,Sinal_Iris_X,Sinal_Iris_Y,Sinal_NX,Sinal_NY,Sinal_Z_mm

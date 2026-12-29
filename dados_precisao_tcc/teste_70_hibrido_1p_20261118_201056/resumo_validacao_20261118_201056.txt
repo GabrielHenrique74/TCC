@@ -1,7 +1,0 @@
-Tela: 2880x1800 px | 344x215 mm (16.0") | fonte: EDID
-Câmera: 640x480 @ 30.5 fps (YUY2) | exposição: travada (-5) | foco: automático
-Intrínsecos: fx=640px (FOV horiz. 53°) | estimado (f = largura; rode calibrar_camera.py)
-Escala mm/unidade: 0.1976 (íris)
-
-[natural_3x3] 90 amostras | distância média 417 mm | amostras durante piscada: 0
-   Final (usado)     acurácia:  399.7 px = 6.53° | precisão RMS:  37.7 px = 0.62°  (90 amostras)

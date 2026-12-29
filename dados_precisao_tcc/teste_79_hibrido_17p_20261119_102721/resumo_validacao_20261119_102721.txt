@@ -1,9 +1,0 @@
-Tela: 2880x1800 px | 344x215 mm (16.0") | fonte: EDID
-Câmera: 640x480 @ 29.7 fps (YUY2) | exposição: travada (-5) | foco: automático
-Intrínsecos: fx=400px (FOV horiz. 77°) | calibrado (camera_intrinsecos.json), RMS 1.14px
-Escala mm/unidade: 0.1938 (íris)
-
-[natural_3x3] 90 amostras | distância média 234 mm | amostras durante piscada: 0
-   Final (usado)     acurácia:  160.5 px = 4.66° | precisão RMS:  28.1 px = 0.81°  (90 amostras)
-   Polinomio antigo  acurácia:  224.4 px = 6.58° | precisão RMS:  40.2 px = 1.18°  (90 amostras)
-   Prior fisico      acurácia:  160.5 px = 4.66° | precisão RMS:  28.1 px = 0.81°  (90 amostras)
